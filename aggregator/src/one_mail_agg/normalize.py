@@ -2,7 +2,7 @@ import json
 import hashlib
 from email import message_from_bytes
 from email.header import decode_header, make_header
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 
 from .config import AccountConfig
 from .imap_base import make_imap_uid
@@ -39,6 +39,70 @@ def _nullable_header(msg, name: str) -> str | None:
         return None
     text = _dec(value).strip()
     return text or None
+
+
+def _address_list(values) -> list[str]:
+    """把一批 To/Cc 头值解析成小写、去重、保序的地址列表。
+
+    getaddresses 对畸形头/显示名/编码字容错；任何异常都只丢弃该头，
+    绝不让单封邮件拖垮整个 sync 批次。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        try:
+            pairs = getaddresses([_dec(raw)])
+        except Exception:
+            continue
+        for _, addr in pairs:
+            text = (addr or "").strip().lower()
+            if not text or "@" not in text or text in seen:
+                continue
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def _first_address(values) -> str | None:
+    """取第一个合法地址（Delivered-To / X-Original-To）。"""
+    for raw in values:
+        try:
+            pairs = getaddresses([_dec(raw)])
+        except Exception:
+            continue
+        for _, addr in pairs:
+            text = (addr or "").strip().lower()
+            if text and "@" in text:
+                return text
+    return None
+
+
+def _recipient_fields(msg, to_addr: str) -> tuple[list[str], str | None, str | None]:
+    """解析真实收件人、信封投递地址与「投递进本邮箱的别名」。
+
+    解析失败时降级为 recipient=[to_addr]、delivered_to/alias=None——与
+    from_addr 兜底同等容错，畸形头不得让整批 sync 失败。
+
+    alias 取 delivered_to（当它不等于账号地址时），否则取 To/Cc 中第一个
+    不等于账号地址的地址。account_id 仍是唯一租户边界，别名不参与授权。
+    """
+    try:
+        recipients = _address_list(
+            list(msg.get_all("To", []) or []) + list(msg.get_all("Cc", []) or []))
+        delivered_to = (
+            _first_address(list(msg.get_all("Delivered-To", []) or []))
+            or _first_address(list(msg.get_all("X-Original-To", []) or []))
+        )
+    except Exception:
+        recipients, delivered_to = [], None
+    if not recipients:
+        recipients = [to_addr]
+    alias_addr = None
+    if delivered_to and delivered_to != to_addr:
+        alias_addr = delivered_to
+    else:
+        alias_addr = next((addr for addr in recipients if addr != to_addr), None)
+    return recipients, delivered_to, alias_addr
 
 
 def _references(msg) -> list[str] | None:
@@ -176,6 +240,7 @@ def normalize_message(raw_bytes: bytes, account: AccountConfig, folder: str,
     source_key = source_key_override or legacy_uid
     stable_id = "mail-" + hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:40]
     refs = _references(msg)
+    recipients, delivered_to, alias_addr = _recipient_fields(msg, to_addr)
 
     return {
         "id": stable_id,
@@ -183,6 +248,11 @@ def normalize_message(raw_bytes: bytes, account: AccountConfig, folder: str,
         "account_id": account.id,
         "from_addr": from_addr,
         "to_addr": to_addr,
+        # Recipient/alias exposure. to_addr stays the connected mailbox
+        # address; these fields record who the message was actually sent to.
+        "recipient_addrs_json": json.dumps(recipients, ensure_ascii=False),
+        "delivered_to": delivered_to,
+        "alias_addr": alias_addr,
         "subject": _dec(msg.get("Subject", "")),
         "text_body": text,
         "html_body": html,

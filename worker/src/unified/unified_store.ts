@@ -24,6 +24,7 @@ export interface UnifiedEmailRow {
     provider_message_id: string | null; provider_thread_id: string | null;
     message_id_header: string | null; in_reply_to: string | null; references_json: string | null;
     has_attachments: number | null; source_key: string | null; sync_version: number | null;
+    recipient_addrs_json: string; delivered_to: string | null; alias_addr: string | null;
 }
 
 const stripAddr = (s: string): string => {
@@ -70,6 +71,11 @@ export function buildUnifiedEmailRow(
         // second identity key from mutable headers/address metadata.
         source_key: null,
         sync_version: 1,
+        // Native Email Routing delivers to the envelope recipient directly.
+        // There is no alias layer here, so alias stays NULL.
+        recipient_addrs_json: JSON.stringify([normalizeToAddr(toAddress)]),
+        delivered_to: null,
+        alias_addr: null,
     };
 }
 
@@ -133,6 +139,7 @@ export async function saveUnifiedEmail(
         row.provider, row.source_folder, row.source_folder_id, row.provider_message_id,
         row.provider_thread_id, row.message_id_header, row.in_reply_to, row.references_json,
         row.has_attachments, row.source_key, row.sync_version, 0,
+        row.recipient_addrs_json, row.delivered_to, row.alias_addr,
     ]);
     if ((result as { success?: boolean }).success) await releaseAttachmentGc(c.env, uploadedKeys, [row.id]);
 }

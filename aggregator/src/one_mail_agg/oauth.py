@@ -15,7 +15,17 @@ from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from
 _MSA_REFRESH_SKEW_SECONDS = 300
 _MSA_DEFAULT_TTL_SECONDS = 3600
 _MSA_MIN_TTL_SECONDS = 60
+# IMAP 读信与 SMTP 发信使用不同的委托权限。MSA 的 token 端点在携带 scope 时
+# 只返回该 scope 的 access_token，因此发信必须单独请求 SMTP.Send——否则
+# XOAUTH2 SMTP 会拿一个没有发信权限的 token 去认证（535/401）。
+# 读信缓存仍只按 IMAP scope 记录，发信兑换不写读缓存：两者访问令牌不可互换。
+_MSA_IMAP_SCOPE = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
+_MSA_SMTP_SCOPE = "https://outlook.office.com/SMTP.Send offline_access"
 _msa_access_cache: dict[tuple[str, str], tuple[str, float]] = {}
+# 发信 token 单独缓存：权限不同不能混用，键格式与读信缓存一致
+# （client_id, 兑换后的 refresh_token）。发信频率低但一封一封兑换同样会
+# 无谓消耗 RT，按同一提前刷新窗口复用即可。
+_msa_smtp_access_cache: dict[tuple[str, str], tuple[str, float]] = {}
 _msa_cache_lock = threading.Lock()
 
 
@@ -66,38 +76,56 @@ def _msa_cache_key(client_id, refresh_token) -> tuple[str, str]:
     return (str(client_id or ""), str(refresh_token or ""))
 
 
-def cached_msa_access_token(oauth: dict, on_rotated=None, now: float | None = None) -> str:
-    """复用尚未到期的 MSA access_token，避免每次 IMAP 重连都轮换 refresh_token。
-
-    命中条件是调用方当前持有的 refresh_token 与缓存键一致且未到提前刷新窗口。
-    兑换成功后改记在轮换后的 RT 上，下次重连回读到新 RT 即可命中。
-    """
+def _cached_access_token(
+    oauth: dict,
+    cache: dict[tuple[str, str], tuple[str, float]],
+    on_rotated=None,
+    scope: str = _MSA_IMAP_SCOPE,
+    now: float | None = None,
+) -> str:
+    """按 scope 对应的缓存复用 access_token；缓存键始终是轮换后的 RT。"""
     current_rt = oauth.get("refresh_token")
     key = _msa_cache_key(oauth.get("client_id"), current_rt)
     current = now if now is not None else time.monotonic()
     with _msa_cache_lock:
-        cached = _msa_access_cache.get(key)
+        cached = cache.get(key)
         if cached is not None and cached[1] > current:
             return cached[0]
-    access, new_rt, expires_in = _redeem_msa_access_token(oauth, on_rotated)
+    access, new_rt, expires_in = _redeem_msa_access_token(oauth, on_rotated, scope=scope)
     ttl = expires_in if isinstance(expires_in, (int, float)) and expires_in > 0 else _MSA_DEFAULT_TTL_SECONDS
     deadline = current + max(_MSA_MIN_TTL_SECONDS, float(ttl) - _MSA_REFRESH_SKEW_SECONDS)
     stored_rt = new_rt or current_rt
     stored_key = _msa_cache_key(oauth.get("client_id"), stored_rt)
     with _msa_cache_lock:
         if stored_key != key:
-            _msa_access_cache.pop(key, None)
-        _msa_access_cache[stored_key] = (access, deadline)
+            cache.pop(key, None)
+        cache[stored_key] = (access, deadline)
     return access
 
 
-def _redeem_msa_access_token(oauth: dict, on_rotated=None) -> tuple[str, str | None, int | float | None]:
-    """向 /consumers 兑换一次。返回 access_token、轮换后的 RT、expires_in。"""
+def cached_msa_access_token(oauth: dict, on_rotated=None, now: float | None = None) -> str:
+    """复用尚未到期的 MSA access_token，避免每次 IMAP 重连都轮换 refresh_token。
+
+    命中条件是调用方当前持有的 refresh_token 与缓存键一致且未到提前刷新窗口。
+    兑换成功后改记在轮换后的 RT 上，下次重连回读到新 RT 即可命中。
+    """
+    return _cached_access_token(oauth, _msa_access_cache, on_rotated, _MSA_IMAP_SCOPE, now)
+
+
+def _redeem_msa_access_token(
+    oauth: dict,
+    on_rotated=None,
+    scope: str = _MSA_IMAP_SCOPE,
+) -> tuple[str, str | None, int | float | None]:
+    """向 /consumers 兑换一次。返回 access_token、轮换后的 RT、expires_in。
+
+    scope 决定 access_token 的委托权限；MSA 只签发请求中列出的权限。
+    """
     payload = {
         "client_id": oauth["client_id"],
         "refresh_token": oauth["refresh_token"],
         "grant_type": "refresh_token",
-        "scope": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+        "scope": scope,
     }
     if oauth.get("client_secret"):
         payload["client_secret"] = oauth["client_secret"]
@@ -122,6 +150,18 @@ def msa_access_token(oauth: dict, on_rotated=None) -> str:
     未过期的 access_token 会被复用，避免 IMAP 会话被服务端掐断后反复轮换 RT。
     """
     return cached_msa_access_token(oauth, on_rotated)
+
+
+def msa_smtp_access_token(oauth: dict, on_rotated=None) -> str:
+    """SMTP XOAUTH2 发信专用 access_token（仅 SMTP.Send scope）。
+
+    读信继续走 msa_access_token 的 IMAP scope 缓存；发信刻意用独立的缓存——
+    两种 access_token 的权限互不覆盖，混用会让其中一条链路认证失败。
+    与读信同理，缓存避免每封邮件都兑换一次 RT（连续发信会无谓消耗刷新令牌）。
+    """
+    return _cached_access_token(
+        oauth, _msa_smtp_access_cache, on_rotated, scope=_MSA_SMTP_SCOPE,
+    )
 
 
 _TOKEN_FN = {

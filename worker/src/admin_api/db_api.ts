@@ -179,6 +179,7 @@ CREATE TABLE IF NOT EXISTS user_mail_accounts (
     smtp_port INTEGER,
     smtp_ssl INTEGER DEFAULT 1,
     proxy_policy TEXT DEFAULT 'auto',
+    aliases_json TEXT,
     last_sync_at INTEGER,
     last_error TEXT,
     created_at INTEGER
@@ -194,7 +195,7 @@ CREATE TABLE IF NOT EXISTS emails (
     to_addr TEXT NOT NULL, subject TEXT, text_body TEXT, html_body TEXT,
     received_at INTEGER NOT NULL, internal_date INTEGER, headers_json TEXT,
     is_read INTEGER DEFAULT 0, is_starred INTEGER DEFAULT 0, flags_json TEXT, attachments_json TEXT, raw_ref TEXT,
-    imap_uid TEXT, updated_at INTEGER
+    imap_uid TEXT, updated_at INTEGER, recipient_addrs_json TEXT, delivered_to TEXT, alias_addr TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_emails_source ON emails(source);
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
@@ -426,6 +427,7 @@ async function ensurePop3Columns(db: D1Database): Promise<string[]> {
         ['smtp_port', 'INTEGER'],
         ['smtp_ssl', 'INTEGER DEFAULT 1'],
         ['proxy_policy', "TEXT DEFAULT 'auto'"],
+        ['aliases_json', 'TEXT'],
     ]);
     await db.batch([
         db.prepare(`UPDATE user_mail_accounts SET use_ssl = 1 WHERE use_ssl IS NULL`),

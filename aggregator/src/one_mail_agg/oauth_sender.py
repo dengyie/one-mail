@@ -20,7 +20,7 @@ import requests
 
 from .config import AccountConfig
 from .graph_source import graph_access_token, GRAPH_IMMUTABLE_PREFER
-from .oauth import gmail_access_token, msa_access_token, outlook_access_token
+from .oauth import gmail_access_token, msa_smtp_access_token, normalize_provider, outlook_access_token
 from .smtp_sender import (
     OutboundIdentityError,
     OutboundOutcomeUnknown,
@@ -71,19 +71,53 @@ def _graph_scope_allows_send(oauth: dict) -> bool:
     return True
 
 
-def _xoauth2_auth(client, username: str, access_token: str) -> None:
-    """Perform SMTP XOAUTH2 authentication.
+def _decode_xoauth2_challenge(resp) -> str:
+    """Decode the base64 JSON error payload some servers send with 334.
 
-    The auth string format is: user={email}\x01auth=Bearer {token}\x01\x01
+    A successful 334 carries an empty challenge (the client answers with an
+    empty line). A non-empty one is the provider's error document, e.g.
+    ``{"status":"401"}`` for an expired or under-scoped token.
+    """
+    raw = resp if isinstance(resp, bytes) else str(resp or "").encode()
+    raw = raw.strip()
+    if not raw:
+        return ""
+    try:
+        return base64.b64decode(raw, validate=True).decode("utf-8", errors="replace")
+    except Exception:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _xoauth2_auth(client, username: str, access_token: str) -> None:
+    """Perform SMTP XOAUTH2 authentication (RFC 7628).
+
+    Sequence: ``AUTH XOAUTH2 <base64>`` answers 334 (challenge) or 235
+    (immediate success). Microsoft's SMTP endpoint answers 235 outright;
+    Gmail answers 334 with an empty challenge, which the client must finish
+    with an empty line before the 235 arrives. A non-empty 334 challenge is
+    the provider's error payload and must be surfaced as an auth rejection.
     """
     auth_string = f"user={username}\x01auth=Bearer {access_token}\x01\x01"
     encoded = base64.b64encode(auth_string.encode()).decode()
     code, resp = client.docmd("AUTH", "XOAUTH2 " + encoded)
-    # XOAUTH2 response is 334 + base64 challenge on success, or a JSON error.
-    if code != 334:
-        error_text = (resp.decode(errors="replace")
-                      if isinstance(resp, bytes) else str(resp))
-        raise OutboundIdentityError(f"XOAUTH2 auth rejected: {error_text}")
+    if code == 235:
+        return
+    if code == 334:
+        detail = _decode_xoauth2_challenge(resp)
+        if not detail:
+            code, resp = client.docmd("")
+            if code == 235:
+                return
+            detail = _decode_xoauth2_challenge(resp) or str(resp)
+        else:
+            # Consume the exchange so the connection is not left mid-auth.
+            try:
+                client.docmd("")
+            except Exception:
+                pass
+        raise OutboundIdentityError(f"XOAUTH2 auth rejected: {detail}")
+    detail = _decode_xoauth2_challenge(resp) or repr(resp)
+    raise OutboundIdentityError(f"XOAUTH2 auth rejected ({code}): {detail}")
 
 
 def _send_smtp_xoauth(
@@ -338,9 +372,17 @@ def send_outlook_smtp(account: AccountConfig, payload: dict, config) -> str | No
     /common. The choice is made by the token_fn passed in — see oauth.py for
     the distinction.
     """
-    # MSA (consumer) or organizational? The account source determines the tenant.
+    # Route by the OAuth provider (same signal the read path uses), not just the
+    # source: an organizational mailbox stored as imap_outlook carries a
+    # confidential-client token from /common, while MSA consumer accounts need
+    # the SMTP.Send-scoped /consumers token. The IMAP-scoped reader token is not
+    # accepted by smtp-mail.outlook.com (XOAUTH2 would fail 535/401).
     source = str(account.source or "").strip().lower()
-    token_fn = msa_access_token if source in ("msa", "imap_outlook") else outlook_access_token
+    provider = normalize_provider((account.oauth or {}).get("provider"))
+    if provider == "msa" or (provider is None and source in ("msa", "imap_outlook")):
+        token_fn = msa_smtp_access_token
+    else:
+        token_fn = outlook_access_token
     return _send_smtp_xoauth(account, payload, config, token_fn, "outlook")
 
 

@@ -63,9 +63,10 @@
 
 ### 2.6 Outlook / Graph scope（已确定需重新授权）
 
-- MSA / Outlook 的 scope 硬编码为 `https://outlook.office.com/IMAP.AccessAsUser.All offline_access`（`oauth.py:57/100`），**不含 `SMTP.Send`**。
+- MSA / Outlook 的读信 scope 是 `https://outlook.office.com/IMAP.AccessAsUser.All offline_access`（`oauth.py`），**不含 `SMTP.Send`**。自 2026-12-05 起发信不再复用读信 token：`msa_smtp_access_token()` 单独以 `https://outlook.office.com/SMTP.Send offline_access` 兑换，写独立的发信缓存（与读信缓存互不混用；连续发信不会每封都轮换 RT）。
 - Graph scope 按卡存 `account.oauth["scope"]`，`mutation_jobs.py:359` 的 `_graph_scope_allows_write` 已能区分 `Mail.Read` vs `Mail.ReadWrite`；发信需额外 `Mail.Send`，现有卡大概率没有。
-- 这两类账号发信需要一次「追加 scope 的重新授权」流程（复用现有 OAuth 登录流程 + 更新 scope 后重签 refresh_token）。
+- 但「代码会请求 SMTP.Send」不等于「账号已同意」：委托权限由当初授权时的同意范围决定，存量 IMAP-only 账号仍需一次「追加 scope 的重新授权」。授权端点必须用 v2 的 `https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize`；v1 的 `login.live.com/oauth20_authorize.srf` 不认 PKCE，兑换时报 `AADSTS70000 code_verifier mismatch`。授权码只兑换一次，新 RT 回写 Worker 后即可发信。
+- XOAUTH2 按 RFC 7628 处理两种成功形态：微软 SMTP 直接回 `235`；Gmail 回 `334` 空 challenge，客户端回空行后再 `235`。非空 334 challenge 是服务端错误 JSON，按认证失败上报（旧实现只认 334，会把微软的 235 误判失败）。
 
 ## 3. 核心架构决策
 

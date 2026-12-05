@@ -67,13 +67,13 @@ test("scoped delete queues only the owned email and job status honors snapshot s
 test("meta and list preserve account/source scope; empty scope is empty", async () => {
     const f = await fixture();
     assert.deepEqual(await (await f.request("/shard/meta?account_id=acctA")).json(), {
-        sources: ["imap_qq"], accounts: ["acctA"], to_addrs: ["mine@example"],
-        mailboxes: [{ account_id: "acctA", source: "imap_qq", to_addr: "mine@example", count: 1 }],
+        sources: ["imap_qq"], accounts: ["acctA"], to_addrs: ["mine@example"], aliases: [],
+        mailboxes: [{ account_id: "acctA", source: "imap_qq", to_addr: "mine@example", count: 1, aliases: [] }],
     });
     const list = await f.request("/shard/emails", { method: "POST", body: { limit: 20, account_ids: ["acctA", "acctB"], with_count: 0 } });
     assert.equal(list.status, 200);
     assert.deepEqual((await list.json()).results.map(row => row.id), ["a"]);
-    assert.deepEqual(await (await f.request("/shard/meta", { scope: { account_ids: [], sources: null } })).json(), { sources: [], accounts: [], mailboxes: [], to_addrs: [] });
+    assert.deepEqual(await (await f.request("/shard/meta", { scope: { account_ids: [], sources: null } })).json(), { sources: [], accounts: [], mailboxes: [], to_addrs: [], aliases: [] });
     assert.equal((await f.request("/shard/meta?account_id=acctB")).status, 403);
     f.sqlite.close();
 });
@@ -99,8 +99,8 @@ test("150-account/source scope headers keep meta and folders bounded and interse
     };
     f.bindings.length = 0;
     assert.deepEqual(await (await f.request("/shard/meta", { scope })).json(), {
-        sources: ["imap_qq"], accounts: ["acctA"], to_addrs: ["mine@example"],
-        mailboxes: [{ account_id: "acctA", source: "imap_qq", to_addr: "mine@example", count: 1 }],
+        sources: ["imap_qq"], accounts: ["acctA"], to_addrs: ["mine@example"], aliases: [],
+        mailboxes: [{ account_id: "acctA", source: "imap_qq", to_addr: "mine@example", count: 1, aliases: [] }],
     });
     const folders = await f.request("/shard/folders", { scope });
     assert.equal(folders.status, 200);
@@ -197,5 +197,53 @@ test("schema repairs the legacy attachment GC locator column", async () => {
         "storage_key", "attempts", "last_error", "created_at", "updated_at",
     ]);
     assert.equal(sqlite.prepare("SELECT storage_key FROM attachment_gc").get().storage_key, key);
+    sqlite.close();
+});
+
+test("schema upgrades a legacy shard that predates the alias columns", async () => {
+    // Regression: a thin shard created before recipient/alias exposure has an
+    // `emails` table without recipient_addrs_json/delivered_to/alias_addr.
+    // SHARD_INIT_SQL must not create the alias index there (CREATE TABLE IF NOT
+    // EXISTS is a no-op for the existing table) — the column is added by
+    // ensureProviderIdentitySchema first, and only then is the index created.
+    const sqlite = new DatabaseSync(":memory:");
+    sqlite.exec(`CREATE TABLE emails (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, account_id TEXT,
+        from_addr TEXT NOT NULL, to_addr TEXT NOT NULL, subject TEXT,
+        text_body TEXT, html_body TEXT, received_at INTEGER NOT NULL,
+        internal_date INTEGER, headers_json TEXT, is_read INTEGER DEFAULT 0,
+        is_starred INTEGER DEFAULT 0, flags_json TEXT, attachments_json TEXT,
+        raw_ref TEXT, imap_uid TEXT, updated_at INTEGER, provider TEXT,
+        source_folder TEXT, source_folder_id TEXT, provider_message_id TEXT,
+        provider_thread_id TEXT, message_id_header TEXT, in_reply_to TEXT,
+        references_json TEXT, has_attachments INTEGER, source_key TEXT,
+        sync_version INTEGER
+    );
+    INSERT INTO emails(id, source, account_id, from_addr, to_addr, received_at, provider, provider_message_id)
+      VALUES ('legacy-1', 'imap_qq', 'acctA', 'sender@example', 'mine@example', 1, 'imap', 'legacy');`);
+    const db = {
+        async exec(sql) { sqlite.exec(sql); },
+        prepare(sql) {
+            let args = [];
+            return {
+                bind(...values) { args = values; return this; },
+                async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } }; },
+                async all() { return { results: sqlite.prepare(sql).all(...args) }; },
+                async first() { return sqlite.prepare(sql).get(...args) ?? null; },
+            };
+        },
+        async batch(statements) { return Promise.all(statements.map(statement => statement.run())); },
+    };
+    await initializeShardSchema(db);
+    // Replay must stay idempotent on the now-upgraded shard.
+    await initializeShardSchema(db);
+    const columns = new Set(sqlite.prepare("PRAGMA table_info(emails)").all().map(row => row.name));
+    for (const name of ["recipient_addrs_json", "delivered_to", "alias_addr"]) {
+        assert.ok(columns.has(name), `legacy shard missing ${name} after init`);
+    }
+    const indexes = new Set(sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name));
+    assert.ok(indexes.has("idx_emails_alias_addr_nocase"), "alias index must exist after the column is added");
+    // The upgrade must not rewrite the historical row.
+    assert.equal(sqlite.prepare("SELECT to_addr FROM emails WHERE id='legacy-1'").get().to_addr, "mine@example");
     sqlite.close();
 });

@@ -37,7 +37,9 @@ const makeDb = () => {
     text_body TEXT,
     html_body TEXT,
     received_at INTEGER,
-    is_read INTEGER
+    is_read INTEGER,
+    alias_addr TEXT,
+    recipient_addrs_json TEXT
   )`);
   db.exec(`CREATE INDEX idx_emails_to_addr ON emails(to_addr)`);
   db.exec(`CREATE INDEX idx_emails_to_addr_nocase ON emails(to_addr COLLATE NOCASE, received_at DESC)`);
@@ -114,11 +116,12 @@ test("unified_query 的 to_addr 单值与多值过滤大小写不敏感", () => 
   const db = makeDb();
 
   const single = buildEmailFilters({ to_addr: MIXED_LOWER });
-  assert.equal(single.where, `1=1 AND ${TO_ADDR_NOCASE} = ?`);
+  // The account-address leg keeps the NOCASE comparison inside the alias OR-group.
+  assert.ok(single.where.includes(`${TO_ADDR_NOCASE} IN (?)`));
   assert.deepEqual(rowsFor(db, single.where, single.params).map((r) => r.id), ["mail-lower", "mail-mixed"]);
 
   const multi = buildEmailFilters({ to_addr: `${MIXED_LOWER},someone.else@outlook.com` });
-  assert.equal(multi.where, `1=1 AND ${TO_ADDR_NOCASE} IN (?,?)`);
+  assert.ok(multi.where.includes(`${TO_ADDR_NOCASE} IN (?,?)`));
   assert.deepEqual(
     rowsFor(db, multi.where, multi.params).map((r) => r.id),
     ["mail-lower", "mail-mixed", "mail-other"],
@@ -136,8 +139,9 @@ test("boundedEmailFilter 的 json_each 重写保留 COLLATE NOCASE", () => {
   const db = makeDb();
   const filter = buildEmailFilters({ to_addr: `${MIXED_LOWER},someone.else@outlook.com` });
   const bounded = boundedEmailFilter(filter);
-  assert.equal(bounded.where, `1=1 AND ${TO_ADDR_NOCASE} IN (SELECT value FROM json_each(?))`);
-  assert.equal(bounded.params.length, 1);
+  assert.ok(bounded.where.includes(`${TO_ADDR_NOCASE} IN (SELECT value FROM json_each(?))`));
+  // 1 compacted mailbox binding + 2 alias binds + 2 lowered recipient binds.
+  assert.equal(bounded.params.length, 5);
   assert.deepEqual(JSON.parse(bounded.params[0]), [MIXED_LOWER, "someone.else@outlook.com"]);
 
   const rows = rowsFor(db, bounded.where, bounded.params);

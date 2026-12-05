@@ -373,11 +373,11 @@ test("empty map preserves legacy count bodies and never calls a shard", async ()
 test("bounded filters preserve SQL results and parameter order around multiple IN lists", () => {
     const sqlite = new DatabaseSync(":memory:");
     try {
-        sqlite.exec("CREATE TABLE emails(source TEXT,account_id TEXT,to_addr TEXT,subject TEXT,from_addr TEXT,text_body TEXT,received_at INTEGER)");
-        sqlite.prepare("INSERT INTO emails VALUES (?,?,?,?,?,?,?)").run("imap_gmail", "mine", "me@test", "code", "sender", "body", 5);
+        sqlite.exec("CREATE TABLE emails(source TEXT,account_id TEXT,to_addr TEXT,alias_addr TEXT,delivered_to TEXT,recipient_addrs_json TEXT,subject TEXT,from_addr TEXT,text_body TEXT,received_at INTEGER)");
+        sqlite.prepare("INSERT INTO emails VALUES (?,?,?,?,?,?,?,?,?,?)").run("imap_gmail", "mine", "me@test", null, null, null, "code", "sender", "body", 5);
         const filter = buildEmailFilters({ source: "imap_gmail,imap_qq", account_id: "mine,other", to_addr: "me@test,you@test", since: "1", until: "10", q: "code" });
         const bounded = boundedEmailFilter(filter);
-        assert.equal(bounded.params.length, 8);
+        assert.equal(bounded.params.length, 14);
         assert.deepEqual(sqlite.prepare(`SELECT * FROM emails WHERE ${bounded.where}`).all(...bounded.params), sqlite.prepare(`SELECT * FROM emails WHERE ${filter.where}`).all(...filter.params));
     } finally { sqlite.close(); }
 });
@@ -424,7 +424,7 @@ test("gateway and real SQLite shard isolate detail/delete/status/meta for two te
             const meta = await (await app.request("https://gateway.invalid/api/unified/meta", { headers }, env)).json();
             assert.deepEqual(meta.accounts, ["mine"]);
             assert.deepEqual(meta.mailboxes, [
-                { account_id: "mine", source: "imap_gmail", to_addr: "mine@test", count: 1 },
+                { account_id: "mine", source: "imap_gmail", to_addr: "mine@test", count: 1, aliases: [] },
             ]);
             assert.deepEqual(meta.to_addrs, ["mine@test"]);
             const list = await (await federation.federatedListEmails(context(readonly), map, { rest: {}, limit: 10, withCount: false })).json();

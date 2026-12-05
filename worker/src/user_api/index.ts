@@ -47,6 +47,7 @@ api.post('/user_api/mail_accounts/discover', mail_accounts.discover);
 api.post('/user_api/mail_accounts/smart-connect', mail_accounts.smartConnect);
 api.delete('/user_api/mail_accounts/:id', mail_accounts.remove);
 api.post('/user_api/mail_accounts/:id/toggle', mail_accounts.toggle);
+api.post('/user_api/mail_accounts/:id/aliases', mail_accounts.setAliases);
 api.post('/user_api/mail_accounts/:id/test-connection', mail_accounts.testConnection);
 api.post('/user_api/mail_accounts/:id/sync', mail_accounts.syncNow);
 

@@ -35,8 +35,8 @@ test("listEmails parses with_count out of the query string", () => {
 
 test("offset mode forwards skipCount to handleListQuery", () => {
     assert.ok(
-        /params(?: as string\[\])?, limit, offset, UNIFIED_EMAIL_ORDER, \[\], \{ skipCount: !withCount \}\)/.test(indexSrc),
-        "offset branch must pass skipCount so handleListQuery skips the count query",
+        /params(?: as string\[\])?, limit, offset, UNIFIED_EMAIL_ORDER, \[\],\s*\{ skipCount: !withCount, mapRows: \(rows\) => withUnifiedAliasFieldsAll\(rows\) \}/.test(indexSrc),
+        "offset branch must pass skipCount (and alias shaping) to handleListQuery",
     );
 });
 

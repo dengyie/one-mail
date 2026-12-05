@@ -3,6 +3,7 @@ import { handleListQuery, commonGetUserRole } from "../common";
 import { checkIsAdmin } from "../utils";
 import { isAdminLockedOut, recordAdminFailure, clearAdminFailures, getAdminFailCount } from "./admin_lockout";
 import { ingestHandler } from "./ingest";
+import { aliasBackfill } from "./alias_backfill.ts";
 import { countEmails, statsEmails, verifCodes, getMetaOptions } from "./extra_endpoints";
 import {
     claimMutationJobs,
@@ -39,7 +40,12 @@ import {
     primaryOnlyContext,
     downloadRemoteAttachment,
 } from "./federation.ts";
-import { UNIFIED_EMAIL_ORDER, UNIFIED_EMAIL_SELECT } from "./unified_sql.ts";
+import {
+    UNIFIED_EMAIL_ORDER,
+    UNIFIED_EMAIL_SELECT,
+    withUnifiedAliasFields,
+    withUnifiedAliasFieldsAll,
+} from "./unified_sql.ts";
 import mail_accounts from "../user_api/mail_accounts";
 import {
     DEFAULT_MAX_UNIFIED_PAGE_SIZE,
@@ -215,7 +221,8 @@ export const listEmails = async (c: Context<HonoCustomType>) => {
         return handleListQuery(c,
             `${UNIFIED_EMAIL_SELECT} WHERE ${where}`,
             `SELECT count(*) as count FROM emails WHERE ${where}`,
-            params as string[], limit, offset, UNIFIED_EMAIL_ORDER, [], { skipCount: !withCount });
+            params as string[], limit, offset, UNIFIED_EMAIL_ORDER, [],
+            { skipCount: !withCount, mapRows: (rows) => withUnifiedAliasFieldsAll(rows) });
     }
 
     if (!Number.isInteger(requestedLimit) || requestedLimit <= 0 || requestedLimit > HARD_MAX_UNIFIED_PAGE_SIZE) {
@@ -267,7 +274,7 @@ export const listEmails = async (c: Context<HonoCustomType>) => {
             : null;
 
     return c.json({
-        results: page,
+        results: page.map(withUnifiedAliasFields),
         count: count ?? null,
         next_cursor: nextCursor,
         has_more: hasMore,
@@ -283,7 +290,10 @@ const getEmail = async (c: Context<HonoCustomType>) => {
         if (!(await checkRowAccess(c, row))) {
             return c.json({ error: "forbidden" }, 403);
         }
-        return c.json({ ...row, attachments_json: publicAttachmentJson((row as Record<string, unknown>).attachments_json) });
+        return c.json(withUnifiedAliasFields({
+            ...row,
+            attachments_json: publicAttachmentJson((row as Record<string, unknown>).attachments_json),
+        }));
     }
     if (!hasRemoteShards(map)) return c.json({ error: "not found" }, 404);
     return fanOutGet(c, map, `/shard/emails/${encodeURIComponent(c.req.param("id") || "")}`);
@@ -390,6 +400,8 @@ api.post("/admin/unified/mutations/:id/result", reportMutationResult); // 聚合
 // External-account outbound send queue (aggregator SMTP/OAuth adapters).
 api.post("/admin/unified/outbound/claim", claimOutboundJobs);
 api.post("/admin/unified/outbound/:id/result", reportOutboundResult);
+// Historical alias backfill (idempotent, paged; fans out to thin shards).
+api.post("/admin/unified/backfill/alias", aliasBackfill);
 // User-facing dispatch contracts live under /user_api; these admin routes are intentionally not exposed here.
 api.post("/admin/unified/keys", createKey);           // x-admin-auth 保护
 

@@ -35,7 +35,10 @@ CREATE TABLE IF NOT EXISTS emails (
     references_json TEXT,
     has_attachments INTEGER,
     source_key TEXT,
-    sync_version INTEGER
+    sync_version INTEGER,
+    recipient_addrs_json TEXT,
+    delivered_to TEXT,
+    alias_addr TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_emails_source ON emails(source);
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
@@ -43,6 +46,9 @@ CREATE INDEX IF NOT EXISTS idx_emails_account ON emails(account_id, received_at 
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr ON emails(to_addr, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
     ON emails(to_addr COLLATE NOCASE, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
+    ON emails(alias_addr COLLATE NOCASE, received_at DESC)
+    WHERE alias_addr IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_order_received ON emails(COALESCE(internal_date, received_at) DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_account_sortkey

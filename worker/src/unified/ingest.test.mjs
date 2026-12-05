@@ -13,8 +13,11 @@ test("toEmailInsertParams fills defaults and keeps legacy imap_uid as source_key
   assert.equal(p[11], 0);                 // is_read default
   assert.equal(p[15], "h:INBOX:1:5");     // legacy imap_uid
   assert.equal(p[26], "h:INBOX:1:5");     // rolling-deploy source_key fallback
-  assert.equal(p.length, 29);
-  assert.equal(p[28], 0);
+  assert.equal(p.length, 32);
+  assert.equal(p[28], 0);                 // is_starred default
+  assert.equal(p[29], "[]");              // recipient_addrs_json default
+  assert.equal(p[30], null);              // delivered_to default
+  assert.equal(p[31], null);              // alias_addr default
 });
 
 test("toEmailInsertParams persists provider identity without promoting unknown fields", () => {

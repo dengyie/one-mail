@@ -33,7 +33,14 @@ import { executeCursorList, executeUnboundedOffsetList, type UnifiedListRow } fr
 import { UNIFIED_EMAIL_ORDER, boundedEmailFilter } from "./unified_sql.ts";
 import { listFolders } from "./folders.ts";
 import { buildVerifAddrClause, escapeSqlLike, mapVerifCodeRows, type VerifRow } from "./verifcode.ts";
-import { stripHtmlToText, type MailboxOption } from "./extra_endpoints.ts";
+import {
+    stripHtmlToText,
+    applyConfiguredAliases,
+    buildMailboxOptions,
+    collectMailboxAliases,
+    mergeAliasLists,
+    type MailboxOption,
+} from "./extra_endpoints.ts";
 import { safeAttachmentId } from "./attachments.ts";
 
 export { hasRemoteShards, loadShardMap };
@@ -525,12 +532,14 @@ const mergeMailboxSets = (sets: MailboxOption[][]): MailboxOption[] => {
                     source: row.source ?? null,
                     to_addr: row.to_addr ?? null,
                     count: Number(row.count) || 0,
+                    aliases: mergeAliasLists(row.aliases),
                 });
                 continue;
             }
             existing.count += Number(row.count) || 0;
             existing.source ??= row.source ?? null;
             existing.to_addr ??= row.to_addr ?? null;
+            existing.aliases = mergeAliasLists(existing.aliases, row.aliases);
         }
     }
     return [...merged.values()]
@@ -650,7 +659,7 @@ export const federatedMeta = async (
 ): Promise<Response> => {
     const limits = requestLimits(c, SHARD_LIST_MAX_BYTES);
     const scoped = await localScopedWhere(c, map, {});
-    const [sourceRes, mailboxRes, toAddrRes] = await Promise.all([
+    const [sourceRes, mailboxRes, toAddrRes, aliasRes] = await Promise.all([
         c.env.DB.prepare(`SELECT DISTINCT source FROM emails WHERE ${scoped.where} AND source IS NOT NULL LIMIT 50`).bind(...scoped.params).all<{ source: string }>(),
         c.env.DB.prepare(
             `SELECT account_id, MAX(source) AS source, MAX(to_addr) AS to_addr, count(*) AS total
@@ -659,6 +668,14 @@ export const federatedMeta = async (
              GROUP BY account_id ORDER BY total DESC, account_id LIMIT 100`,
         ).bind(...scoped.params).all<{ account_id: string; source: string | null; to_addr: string | null; total: number | string }>(),
         c.env.DB.prepare(`SELECT DISTINCT to_addr FROM emails WHERE ${scoped.where} AND to_addr IS NOT NULL LIMIT 200`).bind(...scoped.params).all<{ to_addr: string }>(),
+        c.env.DB.prepare(
+            `SELECT account_id, lower(alias_addr) AS addr, count(*) AS total
+             FROM emails
+             WHERE ${scoped.where} AND account_id IS NOT NULL AND account_id != ''
+               AND alias_addr IS NOT NULL AND alias_addr != ''
+             GROUP BY account_id, lower(alias_addr)
+             ORDER BY total DESC, addr LIMIT 500`,
+        ).bind(...scoped.params).all<{ account_id: string; addr: string; total: number | string }>(),
     ]);
     const { results, degraded } = await fanOutExtra<{
         sources?: string[];
@@ -667,14 +684,11 @@ export const federatedMeta = async (
         to_addrs?: string[];
     }>(c, map, "/shard/meta", {}, limits);
     const mailboxes = mergeMailboxSets([
-        (mailboxRes.results || []).map((row) => ({
-            account_id: row.account_id,
-            source: row.source ?? null,
-            to_addr: row.to_addr ?? null,
-            count: Number(row.total) || 0,
-        })),
+        buildMailboxOptions(mailboxRes.results || [], aliasRes.results || []),
         ...results.map((result) => result.data.mailboxes || []),
     ]);
+    // Configured aliases live on the primary DB, across local and remote accounts.
+    await applyConfiguredAliases(c, mailboxes);
     return c.json(withDegraded({
         sources: mergeStringSets([
             (sourceRes.results || []).map((row) => row.source),
@@ -687,6 +701,7 @@ export const federatedMeta = async (
             (toAddrRes.results || []).map((row) => row.to_addr),
             ...results.map((result) => result.data.to_addrs),
         ], 200),
+        aliases: collectMailboxAliases(mailboxes),
     }, degraded));
 };
 

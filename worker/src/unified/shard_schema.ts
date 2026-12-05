@@ -40,7 +40,10 @@ CREATE TABLE IF NOT EXISTS emails (
     references_json TEXT,
     has_attachments INTEGER,
     source_key TEXT,
-    sync_version INTEGER
+    sync_version INTEGER,
+    recipient_addrs_json TEXT,
+    delivered_to TEXT,
+    alias_addr TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_emails_source ON emails(source);
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);

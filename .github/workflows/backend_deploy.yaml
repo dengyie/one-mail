@@ -557,7 +557,11 @@ jobs:
           echo "Remote D1 audit_logs and backup_runs schema is current"
           # /admin/health status page + deployment_check aggregator liveness probe.
           pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-11-24-aggregator-account-health.sql
-
+      - name: Ensure remote D1 email alias exposure schema before publishing
+        run: >-
+          cd worker/ && trap 'rm -f ../.d1-alias-emails.json ../.d1-alias-accounts.json ../.d1-alias-exposure.sql' EXIT &&
+          pnpm exec wrangler d1 execute DB --remote --command "PRAGMA table_info(emails)" --json > ../.d1-alias-emails.json && pnpm exec wrangler d1 execute DB --remote --command "PRAGMA table_info(user_mail_accounts)" --json > ../.d1-alias-accounts.json && python3 ../db/render_email_alias_exposure_migration.py --emails-schema-json ../.d1-alias-emails.json --accounts-schema-json ../.d1-alias-accounts.json --migration ../db/2026-12-05-email-alias-exposure.sql --output ../.d1-alias-exposure.sql &&
+          if [ -s ../.d1-alias-exposure.sql ]; then pnpm exec wrangler d1 execute DB --remote --yes --file ../.d1-alias-exposure.sql; fi
       - name: Deploy Backend for ${{ github.ref_name }}
         shell: bash
         env:

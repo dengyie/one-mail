@@ -277,3 +277,65 @@ def test_normalize_html_entities_and_whitespace_fallback():
     e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=1003, internal_date_ms=None)
     assert "验证码: 554433" in e["text_body"]
     assert "&nbsp;" not in e["text_body"]
+
+
+def test_normalize_alias_recipient_hits_alias_addr():
+    """To 是别名地址时，recipients 记录真实收件人，alias_addr 暴露别名，
+    to_addr 仍是账号地址（不改变 to_addr 语义）。"""
+    raw = (b"From: Sender <s@ex.com>\r\nTo: mangguoqwq@gmail.com\r\n"
+           b"Subject: alias mail\r\nContent-Type: text/plain\r\n\r\nbody\r\n")
+    e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=2001, internal_date_ms=None)
+    assert e["to_addr"] == "me@qq.com"
+    assert json.loads(e["recipient_addrs_json"]) == ["mangguoqwq@gmail.com"]
+    assert e["alias_addr"] == "mangguoqwq@gmail.com"
+    assert e["delivered_to"] is None
+
+
+def test_normalize_delivered_to_wins_over_to():
+    raw = (b"From: Sender <s@ex.com>\r\nTo: me@qq.com\r\n"
+           b"Delivered-To: alias@ex.com\r\nX-Original-To: older@ex.com\r\n"
+           b"Subject: d\r\nContent-Type: text/plain\r\n\r\nbody\r\n")
+    e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=2002, internal_date_ms=None)
+    assert e["delivered_to"] == "alias@ex.com"
+    assert e["alias_addr"] == "alias@ex.com"
+
+
+def test_normalize_x_original_to_when_delivered_to_absent():
+    raw = (b"From: Sender <s@ex.com>\r\nTo: me@qq.com\r\n"
+           b"X-Original-To: earlier@ex.com\r\n"
+           b"Subject: d\r\nContent-Type: text/plain\r\n\r\nbody\r\n")
+    e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=2003, internal_date_ms=None)
+    assert e["delivered_to"] == "earlier@ex.com"
+    assert e["alias_addr"] == "earlier@ex.com"
+
+
+def test_normalize_multiple_recipients_and_cc():
+    raw = (b"From: Sender <s@ex.com>\r\n"
+           b"To: \"Doe, John\" <john@ex.com>, me@qq.com\r\n"
+           b"Cc: cc1@ex.com, CC2@EX.COM\r\n"
+           b"Subject: multi\r\nContent-Type: text/plain\r\n\r\nbody\r\n")
+    e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=2004, internal_date_ms=None)
+    assert json.loads(e["recipient_addrs_json"]) == [
+        "john@ex.com", "me@qq.com", "cc1@ex.com", "cc2@ex.com",
+    ]
+    # delivered_to 缺失时，alias 取第一个不等于账号地址的收件人。
+    assert e["alias_addr"] == "john@ex.com"
+
+
+def test_normalize_malformed_recipient_headers_degrade_without_crash():
+    raw = (b"From: Sender <s@ex.com>\r\nTo: not-an-address\r\nCc: <<<>>>\r\n"
+           b"Delivered-To: ???\r\n"
+           b"Subject: broken\r\nContent-Type: text/plain\r\n\r\nbody\r\n")
+    e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=2005, internal_date_ms=None)
+    assert json.loads(e["recipient_addrs_json"]) == ["me@qq.com"]
+    assert e["delivered_to"] is None
+    assert e["alias_addr"] is None
+    assert e["to_addr"] == "me@qq.com"
+
+
+def test_normalize_no_alias_when_only_account_address():
+    raw = (b"From: Sender <s@ex.com>\r\nTo: me@qq.com\r\n"
+           b"Subject: plain\r\nContent-Type: text/plain\r\n\r\nbody\r\n")
+    e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=2006, internal_date_ms=None)
+    assert e["alias_addr"] is None
+    assert e["delivered_to"] is None

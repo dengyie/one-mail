@@ -74,15 +74,17 @@ def test_graph_scope_allows_send_default_app_scope_returns_true():
 # ---------------------------------------------------------------------- XOAUTH2
 
 class _FakeSMTP:
-    def __init__(self, docmd_result=(334, b"challenge accepted")):
-        self.docmd_result = docmd_result
+    def __init__(self, docmd_result=(235, b"2.7.0 Authentication successful")):
+        # A list lets a test script the 334-empty-challenge -> 235 handshake.
+        self.docmd_results = docmd_result if isinstance(docmd_result, list) else [docmd_result]
         self.docmd_calls = []
         self.sent = []
         self.quit_called = False
 
     def docmd(self, *args):
         self.docmd_calls.append(args)
-        return self.docmd_result
+        index = min(len(self.docmd_calls) - 1, len(self.docmd_results) - 1)
+        return self.docmd_results[index]
 
     def send_message(self, msg, from_addr, to_addrs):
         self.sent.append((msg, from_addr, to_addrs))
@@ -102,6 +104,23 @@ def test_xoauth2_auth_sends_correct_format():
     import base64
     decoded = base64.b64decode(encoded[len("XOAUTH2 "):]).decode()
     assert decoded == "user=user@example.com\x01auth=Bearer at-123\x01\x01"
+
+
+def test_xoauth2_auth_completes_empty_334_challenge():
+    """Gmail: 334 with an empty challenge needs an empty line before 235."""
+    client = _FakeSMTP([(334, b""), (235, b"2.7.0 Authentication successful")])
+    oauth_send._xoauth2_auth(client, "user@example.com", "at-123")
+    assert [call[0] for call in client.docmd_calls] == ["AUTH", ""]
+
+
+def test_xoauth2_auth_surfaces_334_error_challenge():
+    """A non-empty 334 challenge is the provider's base64 JSON error."""
+    import base64
+    challenge = base64.b64encode(b'{"status":"401"}')
+    client = _FakeSMTP([(334, challenge), (535, b"5.7.0 denied")])
+    with pytest.raises(oauth_send.OutboundIdentityError, match=r'\{"status":"401"\}'):
+        oauth_send._xoauth2_auth(client, "user@example.com", "at-123")
+    assert client.docmd_calls[-1][0] == ""
 
 
 def test_xoauth2_auth_non_334_response_is_identity_error():
@@ -483,6 +502,32 @@ def test_send_outbound_oauth_dispatches_outlook_smtp(monkeypatch):
     monkeypatch.setattr(oauth_send, "send_outlook_smtp", lambda *a: called.update(provider="outlook"))
     oauth_send.send_outbound_oauth(account, _payload(), None)
     assert called == {"provider": "outlook"}
+
+
+def test_send_outlook_smtp_uses_smtp_scope_token_fn(monkeypatch):
+    """MSA 发信必须用 SMTP.Send 专用 token_fn，不能复用读信(IMAP)的。"""
+    account = _oauth_account(source="imap_outlook",
+                             oauth={"provider": "msa", "client_id": "cid",
+                                    "refresh_token": "rt"})
+    captured = {}
+    monkeypatch.setattr(oauth_send, "_send_smtp_xoauth",
+                        lambda *args, **kw: captured.update(token_fn=args[3]))
+    oauth_send.send_outlook_smtp(account, _payload(), None)
+    assert captured["token_fn"] is oauth_send.msa_smtp_access_token
+    # 读信 token 函数不得被发信路径复用
+    assert captured["token_fn"].__name__ != "msa_access_token"
+
+
+def test_send_outlook_smtp_org_provider_uses_common_tenant_token(monkeypatch):
+    """组织账号（oauth.provider=outlook，/common + client_secret）不能走 /consumers。"""
+    account = _oauth_account(source="imap_outlook",
+                             oauth={"provider": "outlook", "client_id": "cid",
+                                    "client_secret": "cs", "refresh_token": "rt"})
+    captured = {}
+    monkeypatch.setattr(oauth_send, "_send_smtp_xoauth",
+                        lambda *args, **kw: captured.update(token_fn=args[3]))
+    oauth_send.send_outlook_smtp(account, _payload(), None)
+    assert captured["token_fn"] is oauth_send.outlook_access_token
 
 
 def test_send_outbound_oauth_dispatches_msa(monkeypatch):

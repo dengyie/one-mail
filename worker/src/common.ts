@@ -736,7 +736,7 @@ export const handleListQuery = async (
     /** Must be pre-validated (e.g. whitelist), NOT raw user input. Interpolated directly into SQL. */
     orderBy?: string,
     hiddenFields: string[] = [],
-    options: { skipCount?: boolean } = {}
+    options: { skipCount?: boolean; mapRows?: (rows: Record<string, unknown>[]) => Record<string, unknown>[] } = {}
 ): Promise<Response> => {
     const msgs = i18n.getMessagesbyContext(c);
     if (typeof limit === "string") {
@@ -764,11 +764,14 @@ export const handleListQuery = async (
     const count = offset == 0
         ? (options.skipCount ? null : await c.env.DB.prepare(countQuery).bind(...params).first("count"))
         : 0;
+    const mappedResults = options.mapRows
+        ? options.mapRows(results as Record<string, unknown>[])
+        : (results as Record<string, unknown>[]);
     if (hiddenFields.length === 0) {
-        return c.json({ results, count });
+        return c.json({ results: mappedResults, count });
     }
 
-    const filteredResults = results.map((row) => hideObjectFields(row, hiddenFields));
+    const filteredResults = mappedResults.map((row) => hideObjectFields(row, hiddenFields));
     return c.json({ results: filteredResults, count });
 }
 

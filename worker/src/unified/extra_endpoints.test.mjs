@@ -128,6 +128,9 @@ test("getMetaOptions returns labeled mailboxes ordered by volume", async () => {
                     if (sql.includes("DISTINCT source")) {
                         return { results: [{ source: "cf_routing" }, { source: "imap_qq" }] };
                     }
+                    if (sql.includes("lower(alias_addr)")) {
+                        return { results: [] };
+                    }
                     if (sql.includes("GROUP BY account_id")) {
                         return {
                             results: [
@@ -157,10 +160,11 @@ test("getMetaOptions returns labeled mailboxes ordered by volume", async () => {
     // accounts 保持字符串数组契约，内容与 mailboxes 一一对应
     assert.deepEqual(res.body.accounts, ["qq-main", "acc_2"]);
     assert.deepEqual(res.body.mailboxes, [
-        { account_id: "qq-main", source: "imap_qq", to_addr: "601560588@qq.com", count: 812 },
-        { account_id: "acc_2", source: "imap_163", to_addr: "mango9502@163.com", count: 3 },
+        { account_id: "qq-main", source: "imap_qq", to_addr: "601560588@qq.com", count: 812, aliases: [] },
+        { account_id: "acc_2", source: "imap_163", to_addr: "mango9502@163.com", count: 3, aliases: [] },
     ]);
     assert.deepEqual(res.body.to_addrs, ["u1@example.com"]);
+    assert.deepEqual(res.body.aliases, []);
 
     // 邮箱列表必须由 account_id 聚合得出，且按邮件量倒序；cf_routing 地址不进这一组，
     // 否则一次性收件地址会把静止账号挤出 LIMIT。
@@ -171,5 +175,70 @@ test("getMetaOptions returns labeled mailboxes ordered by volume", async () => {
     assert.ok(mailboxSql.includes("ORDER BY total DESC"));
     assert.equal(capturedSqls.filter(sql => sql.includes("DISTINCT account_id")).length, 0,
         "the truncated DISTINCT account_id query must be gone");
-    assert.equal(capturedSqls.length, 3);
+    // 4 scoped SELECTs (source/mailbox/to_addr/alias) + 1 configured-alias lookup.
+    assert.equal(capturedSqls.length, 5);
+});
+
+test("getMetaOptions exposes observed and configured aliases without changing to_addrs", async () => {
+    const captured = [];
+    const db = {
+        prepare(sql) {
+            captured.push(sql);
+            const stmt = {
+                bind() { return stmt; },
+                async all() {
+                    if (sql.includes("DISTINCT source")) return { results: [{ source: "imap_gmail" }] };
+                    if (sql.includes("lower(alias_addr)")) {
+                        return { results: [{ account_id: "acc-1", addr: "mangguoqwq@gmail.com", total: 4 }] };
+                    }
+                    if (sql.includes("FROM user_mail_accounts")) {
+                        return {
+                            results: [{
+                                id: "acc-1",
+                                aliases_json: '["Configured@Example.com","mangguoqwq@gmail.com","bad value"]',
+                            }],
+                        };
+                    }
+                    if (sql.includes("GROUP BY account_id")) {
+                        return {
+                            results: [{
+                                account_id: "acc-1", source: "imap_gmail",
+                                to_addr: "dengyietech@gmail.com", total: 7,
+                            }],
+                        };
+                    }
+                    if (sql.includes("DISTINCT to_addr")) {
+                        return { results: [{ to_addr: "dengyietech@gmail.com" }] };
+                    }
+                    return { results: [] };
+                },
+            };
+            return stmt;
+        },
+    };
+    const c = {
+        req: { query: () => ({}) },
+        env: { DB: db },
+        get: (key) => (key === "unifiedUserAuth" ? { isAdmin: true } : undefined),
+        json: (body, status) => ({ body, status }),
+    };
+
+    const res = await getMetaOptions(c);
+    assert.deepEqual(res.body.mailboxes, [{
+        account_id: "acc-1",
+        source: "imap_gmail",
+        to_addr: "dengyietech@gmail.com",
+        count: 7,
+        aliases: [
+            { addr: "mangguoqwq@gmail.com", count: 4, source: "observed" },
+            { addr: "configured@example.com", count: 0, source: "configured" },
+        ],
+    }]);
+    // Top-level aliases are the deduped union of visible mailbox aliases.
+    assert.deepEqual(res.body.aliases, ["configured@example.com", "mangguoqwq@gmail.com"]);
+    // The account-address layer is unchanged.
+    assert.deepEqual(res.body.to_addrs, ["dengyietech@gmail.com"]);
+    // Configured aliases are looked up only for the already-visible accounts.
+    const configuredSql = captured.find(sql => sql.includes("FROM user_mail_accounts"));
+    assert.ok(configuredSql.includes("json_each(?)"));
 });

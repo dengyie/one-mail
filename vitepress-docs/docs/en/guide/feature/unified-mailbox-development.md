@@ -142,6 +142,25 @@ Migration rules:
 - never use only host + UID as a global identity;
 - historical rows lacking source identity must not be silently guessed into threads.
 
+### Alias exposure
+
+One connected account can receive mail for several alias addresses (e.g. `mangguoqwq@gmail.com` arrives in the `dengyietech@gmail.com` mailbox). `to_addr` keeps meaning "the connected mailbox address" and never changes semantics; the real recipients live in three additional columns:
+
+```text
+recipient_addrs_json     JSON array of To + Cc addresses (lowercased, deduped, ordered)
+delivered_to             envelope recipient (Delivered-To, then X-Original-To; nullable)
+alias_addr               the alias that actually delivered into this mailbox (nullable)
+```
+
+- The aggregator parses these at ingest; on parse failure it degrades to `recipient=[to_addr]` with the other fields NULL, so one malformed message never fails a whole sync batch.
+- Native Email Routing writes `recipient_addrs_json=[envelope recipient]` with `delivered_to`/`alias_addr` NULL.
+- Historical rows only stored `headers_json`; backfill them in batches with `POST /api/admin/unified/backfill/alias` (automatically fanned out in shard mode). Only rows with `recipient_addrs_json IS NULL` are touched, so the endpoint is resumable and repeated runs report no changes.
+- `user_mail_accounts.aliases_json` stores user-configured aliases (`GET/POST /user_api/mail_accounts`, `POST /user_api/mail_accounts/:id/aliases`). It only feeds `unified-meta` display and never participates in authorization.
+
+API surface: every item from `/api/unified/emails` and `/api/unified/emails/:id` gains `recipients` (array), `delivered_to`, and `alias`; the original `to` is unchanged. The `to_addr=` filter matches `to_addr`, `alias_addr`, or an exact recipient-list address (case-insensitive, never a substring); `q=` also searches `alias_addr`/`delivered_to`. Each mailbox in `/api/unified/meta` gains `aliases: [{ addr, count, source }]` (`source` is `observed` or `configured`; configured aliases appear even with zero messages) and the top-level response gains a deduped `aliases: string[]`; `to_addrs` is unchanged.
+
+Security: an alias never widens authorization — `account_id`/address ownership remains the tenant boundary. A user filtering by another user's alias only ever sees rows inside their own scope.
+
 ### Folder and thread tables
 
 Add a `mail_account_folders` table with provider folder ID, canonical/display names, folder type, cursor, sync time, and error state.
@@ -168,7 +187,7 @@ GET /api/unified/count
 GET /api/unified/verifcodes
 ```
 
-Extend filters with `folder`, `thread_id`, `has_attachments`, `from`, `to`, `after`, and `before` while retaining `source`, `account_id`, `unread`, and `q`.
+Extend filters with `folder`, `thread_id`, `has_attachments`, `from`, `to`, `to_addr`, `after`, and `before` while retaining `source`, `account_id`, `unread`, and `q`.
 
 ### Unified state actions
 

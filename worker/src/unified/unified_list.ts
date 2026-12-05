@@ -1,7 +1,13 @@
 import type { Context } from "hono";
 import { handleListQuery } from "../common";
 import { cursorPredicate, decodeEmailCursor, encodeEmailCursor } from "./cursor";
-import { UNIFIED_EMAIL_ORDER, UNIFIED_EMAIL_SELECT, boundedEmailFilter } from "./unified_sql.ts";
+import {
+    UNIFIED_EMAIL_ORDER,
+    UNIFIED_EMAIL_SELECT,
+    boundedEmailFilter,
+    withUnifiedAliasFields,
+    withUnifiedAliasFieldsAll,
+} from "./unified_sql.ts";
 
 export type UnifiedListRow = {
     id: string;
@@ -38,7 +44,7 @@ export const executeOffsetList = (
     query.offset,
     query.orderBy ?? UNIFIED_EMAIL_ORDER,
     [],
-    { skipCount: !query.withCount },
+    { skipCount: !query.withCount, mapRows: (rows) => withUnifiedAliasFieldsAll(rows) },
 );
 
 const validateQuery = (query: EmailListQuery): void => {
@@ -66,7 +72,7 @@ export const executeUnboundedOffsetList = async (
             .bind(...query.params).first<number>("count")
         : null;
     return {
-        results: results ?? [],
+        results: (results ?? []).map(withUnifiedAliasFields),
         count: count ?? null,
         next_cursor: null,
         has_more: (results?.length ?? 0) >= query.limit,
@@ -116,7 +122,7 @@ export const executeCursorList = async (
             : null;
 
     return {
-        results: page,
+        results: page.map(withUnifiedAliasFields),
         count: count ?? (decodedCursor ? 0 : null),
         next_cursor: nextCursor,
         has_more: hasMore,

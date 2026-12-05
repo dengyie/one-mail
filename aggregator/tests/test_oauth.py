@@ -7,6 +7,7 @@ from one_mail_agg.oauth import (
     gmail_access_token,
     outlook_access_token,
     msa_access_token,
+    msa_smtp_access_token,
     normalize_provider,
     _TOKEN_FN,
 )
@@ -117,6 +118,80 @@ def test_msa_access_token_rejects_http_error():
         assert False, "应当抛异常"
     except Exception as e:
         assert "400" in str(e)
+
+
+@responses.activate
+def test_msa_smtp_access_token_requests_smtp_scope_and_persists_rotation():
+    """发信 token 必须请求 SMTP.Send（读信 token 不含该权限），并落盘轮换 RT。"""
+    oauth_mod._msa_access_cache.clear()
+    oauth_mod._msa_smtp_access_cache.clear()
+    responses.add(responses.POST, MSA_TOKEN_URL,
+                  json={"access_token": "smtp-tok", "refresh_token": "rt-new",
+                        "expires_in": 3600}, status=200)
+    oauth = {"client_id": "pub-cid", "refresh_token": "rt-old"}
+    persisted = []
+    tok = msa_smtp_access_token(oauth, persisted.append)
+    assert tok == "smtp-tok"
+    assert oauth["refresh_token"] == "rt-new"
+    assert persisted == ["rt-new"]
+
+    req = responses.calls[-1].request
+    body = req.body if isinstance(req.body, str) else req.body.decode("utf-8")
+    assert "SMTP.Send" in body
+    assert "IMAP.AccessAsUser.All" not in body
+    assert "offline_access" in body
+
+
+@responses.activate
+def test_msa_smtp_access_token_not_served_from_imap_cache():
+    """两种 access_token 权限不同，发信不得复用 IMAP 缓存。"""
+    oauth_mod._msa_access_cache.clear()
+    oauth_mod._msa_smtp_access_cache.clear()
+    responses.add(responses.POST, MSA_TOKEN_URL,
+                  json={"access_token": "imap-tok", "expires_in": 3600}, status=200)
+    responses.add(responses.POST, MSA_TOKEN_URL,
+                  json={"access_token": "smtp-tok", "expires_in": 3600}, status=200)
+    oauth = {"client_id": "pub-cid", "refresh_token": "rt"}
+    assert msa_access_token(oauth) == "imap-tok"
+    assert msa_smtp_access_token(oauth) == "smtp-tok"
+    assert len(responses.calls) == 2
+
+
+@responses.activate
+def test_msa_smtp_access_token_cached_for_repeated_sends():
+    """连续发信复用 SMTP token，不因每封邮件都兑换而轮换 RT。"""
+    oauth_mod._msa_smtp_access_cache.clear()
+    responses.add(responses.POST, MSA_TOKEN_URL,
+                  json={"access_token": "smtp-tok", "refresh_token": "rt-new",
+                        "expires_in": 3600}, status=200)
+    oauth = {"client_id": "pub-cid", "refresh_token": "rt-old"}
+    persisted = []
+    assert msa_smtp_access_token(oauth, persisted.append) == "smtp-tok"
+    assert msa_smtp_access_token(oauth, persisted.append) == "smtp-tok"
+    assert len(responses.calls) == 1  # 第二次命中缓存，未再次兑换
+    assert persisted == ["rt-new"]    # RT 只轮换一次
+
+
+@responses.activate
+def test_msa_smtp_access_token_cache_key_follows_rotated_rt():
+    """其他链路轮换 RT 后旧缓存键自然失效，发信按新 RT 重新兑换。"""
+    oauth_mod._msa_smtp_access_cache.clear()
+    responses.add(responses.POST, MSA_TOKEN_URL,
+                  json={"access_token": "smtp-tok-1", "refresh_token": "rt-2",
+                        "expires_in": 3600}, status=200)
+    responses.add(responses.POST, MSA_TOKEN_URL,
+                  json={"access_token": "smtp-tok-2", "refresh_token": "rt-3",
+                        "expires_in": 3600}, status=200)
+    oauth = {"client_id": "pub-cid", "refresh_token": "rt-1"}
+    assert msa_smtp_access_token(oauth) == "smtp-tok-1"
+    assert oauth["refresh_token"] == "rt-2"
+    # 同一进程内第二次发信：命中 rt-2 的缓存，不再兑换。
+    assert msa_smtp_access_token(oauth) == "smtp-tok-1"
+    # 模拟读信链路又轮换了一次 RT，旧缓存键（rt-2）不再匹配。
+    oauth["refresh_token"] = "rt-other"
+    assert msa_smtp_access_token(oauth) == "smtp-tok-2"
+    assert oauth["refresh_token"] == "rt-3"
+    assert len(responses.calls) == 2
 
 
 # ---------------------------------------------------------------------------

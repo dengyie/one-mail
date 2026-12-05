@@ -10,6 +10,8 @@ import { ensureAccountLifecycleTable, lifecycleUpsert } from "../unified/account
 import { discoverMailConfig } from "../core/mail_auto_discovery";
 import { safeFolders, withSpamFolders } from "./mail_folders";
 import { validateMailAccountCreateTarget } from "./mail_target_policy";
+import { MailAccountRow, safeRow } from "./mail_account_view";
+import { normalizeRequestedAliases, setAliases } from "./mail_account_aliases";
 
 // 每用户最多可接入的外部邮箱数（全局默认）。外部邮箱不消耗 mangoqwq 域名地址配额
 // （maxAddressCount 已在 utils.ts isAddressCountLimitReached 排除 source_meta='external'
@@ -60,62 +62,6 @@ const boundedError = (error: unknown, prefix: string): string => {
     const detail = error instanceof Error ? error.message : String(error);
     return `${prefix}: ${detail}`.slice(0, 200);
 };
-
-interface MailAccountRow {
-    id: string;
-    user_id: number;
-    label: string | null;
-    source: string;
-    host: string;
-    port: number;
-    username: string;
-    cred_enc: string;
-    protocol: string;
-    folders_json: string | null;
-    oauth_enc: string | null;
-    // POP3 settings are nullable for compatibility with rows created before
-    // the POP3 configuration migration. Null pop3_ssl means inherit use_ssl.
-    use_ssl: number | null;
-    pop3_host: string | null;
-    pop3_port: number | null;
-    pop3_ssl: number | null;
-    pop3_use_stls: number | null;
-    enabled: number;
-    can_send: number;
-    smtp_host?: string | null;
-    smtp_port?: number | null;
-    smtp_ssl?: number | null;
-    proxy_policy?: string | null;
-    last_sync_at: number | null;
-    last_error: string | null;
-    created_at: number;
-}
-
-/** 对外返回时剔除一切凭据字段（cred_enc / oauth_enc / 解密值）。 */
-const safeRow = (r: MailAccountRow) => ({
-    id: r.id,
-    label: r.label,
-    source: r.source,
-    host: r.host,
-    port: r.port,
-    username: r.username,
-    protocol: r.protocol,
-    folders: safeFolders(r.folders_json),
-    use_ssl: r.use_ssl == null ? true : r.use_ssl === 1,
-    pop3_host: r.pop3_host || null,
-    pop3_port: r.pop3_port ?? null,
-    pop3_ssl: r.pop3_ssl == null ? null : r.pop3_ssl === 1,
-    pop3_use_stls: r.pop3_use_stls == null ? false : r.pop3_use_stls === 1,
-    smtp_host: r.smtp_host || null,
-    smtp_port: r.smtp_port ?? null,
-    smtp_ssl: r.smtp_ssl == null ? true : r.smtp_ssl === 1,
-    proxy_policy: r.proxy_policy || "auto",
-    enabled: r.enabled === 1,
-    can_send: r.can_send === 1,
-    last_sync_at: r.last_sync_at,
-    last_error: r.last_error,
-    created_at: r.created_at,
-});
 
 class ExternalBindingConflictError extends Error {
     constructor(message: string) {
@@ -249,11 +195,13 @@ const executeCreateAccount = async (c: Context<HonoCustomType>, body: Record<str
     const foldersRaw = Array.isArray(body.folders)
         ? body.folders.filter((f) => typeof f === "string" && f.trim()).map((f) => f.trim())
         : [];
+    const aliasesInput = normalizeRequestedAliases(body.aliases);
 
     if (!username || !host || !source || !cred || typeof port !== "number" || !Number.isInteger(port) || port <= 0 || port > 65535
         || useSsl === undefined || pop3Host === undefined || pop3Port === undefined
         || parsedPop3Ssl === undefined || pop3UseStls === undefined
-        || requestedSmtpHost === undefined || requestedSmtpPort === undefined || smtpSsl === undefined) {
+        || requestedSmtpHost === undefined || requestedSmtpPort === undefined || smtpSsl === undefined
+        || !aliasesInput.ok) {
         return c.text(msgs.RequiredFieldMsg, 400);
     }
     if (!ALLOWED_SOURCES.has(source)) return c.text(msgs.InvalidInputMsg, 400);
@@ -312,6 +260,7 @@ const executeCreateAccount = async (c: Context<HonoCustomType>, body: Record<str
     const credEnc = await encryptCred(c, cred);
     const oauthEnc = typeof body.oauth === "string" && body.oauth ? await encryptCred(c, body.oauth) : null;
     const foldersJson = JSON.stringify(foldersRaw.length ? foldersRaw : ["INBOX"]);
+    const aliasesJson = aliasesInput.aliases.length ? JSON.stringify(aliasesInput.aliases) : null;
     const id = crypto.randomUUID();
     const now = Date.now();
 
@@ -320,12 +269,12 @@ const executeCreateAccount = async (c: Context<HonoCustomType>, body: Record<str
             `INSERT INTO user_mail_accounts
              (id, user_id, label, source, host, port, username, cred_enc, protocol,
               folders_json, oauth_enc, use_ssl, pop3_host, pop3_port, pop3_ssl,
-              pop3_use_stls, enabled, smtp_host, smtp_port, smtp_ssl, proxy_policy, created_at)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)`
+              pop3_use_stls, enabled, smtp_host, smtp_port, smtp_ssl, proxy_policy, aliases_json, created_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)`
         ).bind(id, user_id, label || null, source, host, port, username, credEnc,
             protocol, foldersJson, oauthEnc, useSsl ? 1 : 0, pop3Host, pop3Port,
             pop3Ssl == null ? null : pop3Ssl ? 1 : 0, pop3UseStls ? 1 : 0,
-            smtpHost, smtpPort, smtpSsl ? 1 : 0, proxyPolicy, now).run();
+            smtpHost, smtpPort, smtpSsl ? 1 : 0, proxyPolicy, aliasesJson, now).run();
     } catch (e) {
         const error = e as Error;
         if (error.message && error.message.includes("UNIQUE")) {
@@ -492,6 +441,8 @@ const UserMailAccountsModule = {
         ).bind(row.enabled === 1 ? 0 : 1, id, user_id).run();
         return c.json({ success: true, enabled: row.enabled !== 1 });
     },
+
+    setAliases,
 
     /**
      * Validate that an account belongs to the current user before attempting a

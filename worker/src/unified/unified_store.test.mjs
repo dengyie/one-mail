@@ -33,6 +33,10 @@ test("buildUnifiedEmailRow maps parsed mail to a native provider row", () => {
   assert.equal(row.source_key, null); // never invent uniqueness from mutable RFC headers
   assert.equal(row.has_attachments, 1);
   assert.equal(row.sync_version, 1);
+  // Native Email Routing has the envelope recipient and no alias layer.
+  assert.deepEqual(JSON.parse(row.recipient_addrs_json), ["test@mangoqwq.com"]);
+  assert.equal(row.delivered_to, null);
+  assert.equal(row.alias_addr, null);
   const atts = JSON.parse(row.attachments_json);
   assert.deepEqual(atts, [
     { name: "a.pdf", size: 3, mimeType: "application/pdf" },

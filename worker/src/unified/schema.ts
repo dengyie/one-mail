@@ -18,6 +18,11 @@ const PROVIDER_IDENTITY_COLUMNS: Array<[string, string]> = [
     ["has_attachments", "INTEGER"],
     ["source_key", "TEXT"],
     ["sync_version", "INTEGER"],
+    // Recipient/alias exposure: to_addr stays the connected mailbox address;
+    // these columns record who the message was actually addressed to.
+    ["recipient_addrs_json", "TEXT"],
+    ["delivered_to", "TEXT"],
+    ["alias_addr", "TEXT"],
 ];
 
 export const PROVIDER_IDENTITY_INDEX_STATEMENTS = [
@@ -38,6 +43,11 @@ export const PROVIDER_IDENTITY_INDEX_STATEMENTS = [
     // 大小写不敏感的查询会退化成 emails 全表扫描，而 D1 按 rows_read 计费。
     `CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
         ON emails(to_addr COLLATE NOCASE, received_at DESC)`,
+    // Alias lookups are address semantics too. The partial index keeps the
+    // common NULL-alias rows out and supports NOCASE equality lookups.
+    `CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
+        ON emails(alias_addr COLLATE NOCASE, received_at DESC)
+        WHERE alias_addr IS NOT NULL`,
     `CREATE INDEX IF NOT EXISTS idx_emails_account_folder_order_cursor
         ON emails(account_id, source_folder, COALESCE(internal_date, received_at) DESC, id DESC)`,
     // 与上面的 order_cursor 家族同形：source 单列索引无法提供 ORDER BY 有序性，

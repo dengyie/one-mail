@@ -13,10 +13,30 @@ export function buildEmailFilters(q: Record<string, string | undefined>): EmailF
     };
     // to_addr 是地址语义：大小写不敏感比较，多值形态同样适用。
     // source/account_id 是稳定标识（slug / UUID），绝不可折叠大小写。
+    //
+    // A to_addr filter also matches the alias layer: the mailbox address
+    // (to_addr), the address that delivered into it (alias_addr), and any To/Cc
+    // recipient. This only narrows an already-authorized tenant/account scope;
+    // it never grants access by itself (see auth_scope.ts).
     const toAddrClause = (val: string) => {
         const parts = val.split(",").map((s) => s.trim()).filter(Boolean);
-        if (parts.length === 1) { clauses.push(`${TO_ADDR_NOCASE} = ?`); params.push(parts[0]); }
-        else if (parts.length > 1) { clauses.push(`${TO_ADDR_NOCASE} IN (${parts.map(() => "?").join(",")})`); params.push(...parts); }
+        if (!parts.length) return;
+        const placeholders = parts.map(() => "?").join(",");
+        const lowered = parts.map((part) => part.toLowerCase());
+        clauses.push(`(
+            ${TO_ADDR_NOCASE} IN (${placeholders})
+            OR alias_addr COLLATE NOCASE IN (${placeholders})
+            OR EXISTS (
+                SELECT 1 FROM json_each(
+                    CASE WHEN json_valid(recipient_addrs_json)
+                              AND json_type(recipient_addrs_json) = 'array'
+                         THEN recipient_addrs_json ELSE '[]' END
+                ) AS recipient
+                WHERE recipient.type = 'text'
+                  AND lower(recipient.value) IN (${placeholders})
+            )
+        )`);
+        params.push(...parts, ...parts, ...lowered);
     };
     if (q.source)      inClause("source", q.source);
     if (q.account_id)  inClause("account_id", q.account_id);
@@ -71,9 +91,11 @@ export function buildEmailFilters(q: Record<string, string | undefined>): EmailF
     if (q.since)       { clauses.push("received_at >= ?");  params.push(Number(q.since)); }
     if (q.until)       { clauses.push("received_at <= ?");  params.push(Number(q.until)); }
     if (q.q) {
-        clauses.push("(subject LIKE ? OR from_addr LIKE ? OR text_body LIKE ?)");
+        // Keyword search also covers the alias layer so "which address received
+        // this?" can be answered from the standard q parameter.
+        clauses.push("(subject LIKE ? OR from_addr LIKE ? OR text_body LIKE ? OR alias_addr LIKE ? OR delivered_to LIKE ?)");
         const like = `%${q.q}%`;
-        params.push(like, like, like);
+        params.push(like, like, like, like, like);
     }
     return { where: clauses.join(" AND "), params };
 }

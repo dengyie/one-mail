@@ -189,6 +189,25 @@ sync_version             归一化版本
 - provider message ID 不可靠时，保留可解释的复合 source key；
 - 所有源端 ID 必须能追溯到账号和文件夹，不能只用 host + uid。
 
+### 5.1.1 别名暴露（alias exposure）
+
+同一账号可能把多个别名地址的信投递进同一个邮箱（如 `dengyietech@gmail.com` 收下 `mangguoqwq@gmail.com` 的信）。`to_addr` 继续表示「连接的邮箱地址」，语义不变；真实收件人另存三列：
+
+```text
+recipient_addrs_json     To + Cc 的地址 JSON 数组（小写、去重、保序）
+delivered_to             信封投递地址（Delivered-To，其次 X-Original-To，可空）
+alias_addr               真正投递进本邮箱的别名地址（可空）
+```
+
+- 聚合器入库时解析；解析失败降级为 `recipient=[to_addr]`、其余为 NULL，绝不让单封畸形邮件拖垮整批 sync。
+- 原生 Email Routing 写入 `recipient_addrs_json=[信封收件人]`，`delivered_to`/`alias_addr` 为 NULL。
+- 历史行只存了 `headers_json`，可用 `POST /api/admin/unified/backfill/alias`（分片模式自动扇出）按批回填；只处理 `recipient_addrs_json IS NULL` 的行，可重复执行，重复运行不产生变更。
+- `user_mail_accounts.aliases_json` 保存用户配置的别名（`GET/POST /user_api/mail_accounts`、`POST /user_api/mail_accounts/:id/aliases`），仅用于 `unified-meta` 展示，不参与授权。
+
+API 暴露：`/api/unified/emails` 与 `/api/unified/emails/:id` 的每项新增 `recipients`（数组）、`delivered_to`、`alias`；原 `to` 不变。`to_addr=` 过滤命中 `to_addr`、`alias_addr` 或收件人列表中的精确地址（大小写不敏感、非子串）；`q=` 同时搜索 `alias_addr`/`delivered_to`。`/api/unified/meta` 的每个 mailbox 新增 `aliases: [{ addr, count, source }]`（`source` 为 `observed`/`configured`，配置的别名即使 0 封也会出现），顶层新增去重后的 `aliases: string[]`；`to_addrs` 不变。
+
+安全：别名绝不扩大授权，`account_id`/地址归属仍是租户边界。A 用户用 B 的别名过滤只会命中 A 自己范围内的行。
+
 ### 5.2 新增账号/文件夹表
 
 建议增加：
@@ -282,6 +301,7 @@ unread=0|1
 has_attachments=0|1
 from=
 to=
+to_addr=
 after=
 before=
 q=

@@ -6,7 +6,7 @@ import { authorizeShardRequest, parseShardScope, shardScopeAllowsRow } from "./s
 import { resolveScopedEmailFilter } from "./auth_scope.ts";
 import { canAccess } from "./api_keys.ts";
 import { initializeShardSchema } from "./shard_schema.ts";
-import { UNIFIED_EMAIL_ORDER } from "./unified_sql.ts";
+import { UNIFIED_EMAIL_ORDER, withUnifiedAliasFields } from "./unified_sql.ts";
 import { executeCursorList, executeUnboundedOffsetList } from "./unified_list.ts";
 import { ingestHandler } from "./ingest";
 import {
@@ -25,6 +25,7 @@ import { countEmails, getMetaOptions, statsEmails, verifCodes } from "./extra_en
 import { chunkValues, SHARD_ACCOUNT_BIND_CHUNK } from "./shard_merge.ts";
 import { downloadAttachment, uploadAttachment } from "./attachment_routes.ts";
 import { publicAttachmentJson } from "./attachments.ts";
+import { shardAliasBackfill } from "./alias_backfill.ts";
 
 export type ShardListDto = {
     account_ids?: unknown;
@@ -87,7 +88,7 @@ shard.use("/shard/*", async (c, next) => {
         // Empty whitelist means unrestricted in legacy API-key helpers: deny explicitly.
         if (scope.account_ids?.length === 0 || scope.sources?.length === 0) {
             if (rowPath) return c.json({ error: "forbidden" }, 403);
-            if (c.req.path === "/shard/meta") return c.json({ sources: [], accounts: [], mailboxes: [], to_addrs: [] });
+            if (c.req.path === "/shard/meta") return c.json({ sources: [], accounts: [], mailboxes: [], to_addrs: [], aliases: [] });
             if (c.req.path === "/shard/count") return c.json({ count: 0 });
             if (c.req.path === "/shard/stats") return c.json({ count: 0, unread: 0 });
             return c.json({ results: [], count: 0, has_more: false, next_cursor: null });
@@ -205,7 +206,10 @@ shard.get("/shard/emails/:id", async (c) => {
     const row = await c.env.DB.prepare(`SELECT * FROM emails WHERE id = ?`)
         .bind(c.req.param("id")).first();
     if (!row) return c.json({ error: "not found" }, 404);
-    return c.json({ ...(row as Record<string, unknown>), attachments_json: publicAttachmentJson((row as Record<string, unknown>).attachments_json) });
+    return c.json(withUnifiedAliasFields({
+        ...(row as Record<string, unknown>),
+        attachments_json: publicAttachmentJson((row as Record<string, unknown>).attachments_json),
+    }));
 });
 
 shard.get("/shard/emails/:id/attachments/:attachmentId", (c) => downloadAttachment(c));
@@ -222,6 +226,7 @@ shard.get("/shard/count", countEmails);
 shard.get("/shard/stats", statsEmails);
 shard.get("/shard/verifcodes", verifCodes);
 shard.get("/shard/meta", (c) => getMetaOptions(c, c.req.query()));
+shard.post("/shard/backfill/alias", shardAliasBackfill);
 shard.post("/shard/ingest", ingestHandler);
 shard.post("/shard/mutations/claim", claimLegacyMutationJobs);
 shard.post("/shard/mutations/v2/claim", claimMutationJobs);
