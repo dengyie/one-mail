@@ -367,8 +367,8 @@ jobs:
             case "$status:$conclusion" in
               completed:success)
                 remote_ssh() {
-                  local attempt out
-                  for attempt in 1 2 3 4; do
+                  local ssh_attempt out
+                  for ssh_attempt in 1 2 3 4; do
                     # shellcheck disable=SC2029 # "$@" is forwarded literally on purpose; the remote side re-expands by design.
                     if out=$(ssh -p "${LH_SSH_PORT:-22}" -o StrictHostKeyChecking=yes "${LH_SSH_USER:-root}@$LH_SSH_HOST" "$@" 2>&1); then
                       printf '%s\n' "$out"
@@ -378,8 +378,8 @@ jobs:
                       printf '%s\n' "$out" >&2
                       return 1
                     fi
-                    echo "SSH attempt $attempt hit a reset handshake; retrying in $((attempt * 5))s" >&2
-                    sleep $((attempt * 5))
+                    echo "SSH attempt $ssh_attempt hit a reset handshake; retrying in $((ssh_attempt * 5))s" >&2
+                    sleep $((ssh_attempt * 5))
                   done
                   printf '%s\n' "$out" >&2
                   return 1
