@@ -40,7 +40,6 @@ CREATE TABLE IF NOT EXISTS emails (
     delivered_to TEXT,
     alias_addr TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_emails_source ON emails(source);
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_account ON emails(account_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr ON emails(to_addr, received_at DESC);
@@ -50,12 +49,8 @@ CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
     ON emails(alias_addr COLLATE NOCASE, received_at DESC)
     WHERE alias_addr IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_order_received ON emails(COALESCE(internal_date, received_at) DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_account_sortkey
-    ON emails(account_id, COALESCE(internal_date, received_at) DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(is_read, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_star_received ON emails(is_starred, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_order_received ON emails(to_addr, COALESCE(internal_date, received_at) DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_read_received ON emails(to_addr, is_read, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_star_received ON emails(to_addr, is_starred, received_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
@@ -97,3 +92,14 @@ CREATE TABLE IF NOT EXISTS scheduled_locks (
     owner TEXT NOT NULL,
     locked_until INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mail_account_lifecycle (
+    account_id TEXT PRIMARY KEY,
+    user_id INTEGER,
+    username TEXT,
+    state TEXT NOT NULL CHECK (state IN ('deleting', 'purged')),
+    deleting_at INTEGER NOT NULL,
+    purged_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mail_account_lifecycle_user ON mail_account_lifecycle(user_id);
+CREATE INDEX IF NOT EXISTS idx_mail_account_lifecycle_state ON mail_account_lifecycle(state);

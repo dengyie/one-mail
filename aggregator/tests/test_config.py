@@ -227,3 +227,55 @@ def test_shard_account_normalization_preserves_order():
                     shards=[_shard(accounts=[" second ", "first"])])
     assert config.shards[0].accounts == ("second", "first")
     assert config.destination_for({"account_id": "second"}) is config.destinations[1]
+
+
+def test_attachment_storage_defaults_keep_old_configs_compatible(tmp_path):
+    config = Config("https://primary.example", "admin", [])
+    assert config.attachment_storage_url == "http://127.0.0.1:39001"
+    assert config.attachment_storage_token_file == "/opt/one-mail-agg/attachment-storage.token"
+
+    path = tmp_path / "legacy.json"
+    path.write_text(json.dumps({
+        "worker_base_url": "https://primary.example",
+        "admin_token": "admin",
+        "accounts": [],
+    }))
+    loaded = load_config(str(path))
+    # Missing token file must not break startup; it is only read when a job
+    # actually carries attachments.
+    assert loaded.attachment_storage_url == "http://127.0.0.1:39001"
+    assert loaded.attachment_storage_token_file == "/opt/one-mail-agg/attachment-storage.token"
+
+
+def test_load_config_attachment_storage_overrides(tmp_path):
+    path = tmp_path / "attachments.json"
+    path.write_text(json.dumps({
+        "worker_base_url": "https://primary.example",
+        "admin_token": "admin",
+        "accounts": [],
+        "attachment_storage_url": "http://127.0.0.1:40000/",
+        "attachment_storage_token_file": str(tmp_path / "att.token"),
+    }))
+    loaded = load_config(str(path))
+    assert loaded.attachment_storage_url == "http://127.0.0.1:40000"
+    assert loaded.attachment_storage_token_file == str(tmp_path / "att.token")
+
+
+def test_resolve_smtp_endpoint_preset_ignores_db_default_ssl_and_allows_explicit():
+    gmail = AccountConfig(
+        id="g", source="imap_gmail", host="imap.gmail.com", port=993,
+        username="u@gmail.com", password="", smtp_host="", smtp_port=0, smtp_ssl=True,
+    )
+    assert gmail.resolve_smtp_endpoint() == ("smtp.gmail.com", 587, False)
+
+    outlook = AccountConfig(
+        id="o", source="imap_outlook", host="outlook.office365.com", port=993,
+        username="u@outlook.com", password="", smtp_host="", smtp_port=0, smtp_ssl=True,
+    )
+    assert outlook.resolve_smtp_endpoint() == ("smtp-mail.outlook.com", 587, False)
+
+    override = AccountConfig(
+        id="g2", source="imap_gmail", host="imap.gmail.com", port=993,
+        username="u@gmail.com", password="", smtp_host="smtp.custom.example", smtp_port=465, smtp_ssl=True,
+    )
+    assert override.resolve_smtp_endpoint() == ("smtp.custom.example", 465, True)

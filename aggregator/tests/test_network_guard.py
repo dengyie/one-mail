@@ -136,3 +136,34 @@ def test_user_account_proxy_policy_always_bypasses_dns(monkeypatch):
     )
     # Should not raise because proxy_policy="always" uses SOCKS5 remote domain addressing
     assert_public_user_account(account)
+
+
+@pytest.mark.parametrize("bad_host", [
+    "intranet",
+    "redis.internal",
+    "mail.corp",
+    "db.home.arpa",
+    "127.0.0.1.nip.io",
+    "127.0.0.1.127.0.0.1.nip.io",
+    "10-0-0-1.sslip.io",
+    "10-0-0-1-127-0-0-1.sslip.io",
+    "2130706433",
+    "0x7f000001",
+    "0177.0.0.1",
+])
+def test_proxy_policy_always_still_rejects_internal_or_rebinding_hosts(bad_host):
+    with pytest.raises(UnsafeMailTargetError):
+        assert_public_mail_host(bad_host, 993, proxy_policy="always")
+
+
+def test_proxy_policy_always_blocks_non_mail_port_and_private_dns_resolution(monkeypatch):
+    with pytest.raises(UnsafeMailTargetError, match="port"):
+        assert_public_mail_host("mail.custom-overseas.org", 80, proxy_policy="always")
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))],
+    )
+    with pytest.raises(UnsafeMailTargetError, match="non-public"):
+        assert_public_mail_host("mail.custom-overseas.org", 993, proxy_policy="always")

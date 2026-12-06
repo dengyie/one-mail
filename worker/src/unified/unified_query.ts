@@ -88,13 +88,30 @@ export function buildEmailFilters(q: Record<string, string | undefined>): EmailF
             )
         )`);
     }
-    if (q.since)       { clauses.push("received_at >= ?");  params.push(Number(q.since)); }
-    if (q.until)       { clauses.push("received_at <= ?");  params.push(Number(q.until)); }
+    if (q.since) {
+        const since = Number(q.since);
+        if (Number.isFinite(since)) {
+            clauses.push("received_at >= ?");
+            params.push(Math.trunc(since));
+        } else {
+            return { where: "1=0", params: [] };
+        }
+    }
+    if (q.until) {
+        const until = Number(q.until);
+        if (Number.isFinite(until)) {
+            clauses.push("received_at <= ?");
+            params.push(Math.trunc(until));
+        } else {
+            return { where: "1=0", params: [] };
+        }
+    }
     if (q.q) {
         // Keyword search also covers the alias layer so "which address received
-        // this?" can be answered from the standard q parameter.
-        clauses.push("(subject LIKE ? OR from_addr LIKE ? OR text_body LIKE ? OR alias_addr LIKE ? OR delivered_to LIKE ?)");
-        const like = `%${q.q}%`;
+        // this?" can be answered from the standard q parameter. Escape LIKE wildcards.
+        const escaped = q.q.replace(/[\\%_]/g, "\\$&");
+        const like = `%${escaped}%`;
+        clauses.push("(subject LIKE ? ESCAPE '\\' OR from_addr LIKE ? ESCAPE '\\' OR text_body LIKE ? ESCAPE '\\' OR alias_addr LIKE ? ESCAPE '\\' OR delivered_to LIKE ? ESCAPE '\\')");
         params.push(like, like, like, like, like);
     }
     return { where: clauses.join(" AND "), params };

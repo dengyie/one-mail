@@ -49,21 +49,27 @@ const handleContainerClick = (e: MouseEvent) => {
 const htmlContent = computed(() => {
   const renderer = new marked.Renderer();
 
+  const escapeHtml = (value: string) => value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
   renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
     const language = lang && Prism.languages[lang] ? lang : 'javascript';
-    let highlighted = text;
+    let highlighted = escapeHtml(text);
     try {
       if (Prism.languages[language]) {
         highlighted = Prism.highlight(text, Prism.languages[language], language);
       }
     } catch {
-      highlighted = text;
+      highlighted = escapeHtml(text);
     }
 
     return `
       <div class="relative group my-4 rounded-xl overflow-hidden border border-zinc-200 dark:border-zinc-800 bg-zinc-950">
         <div class="flex items-center justify-between px-4 py-1.5 bg-zinc-900/80 border-b border-zinc-800 text-xs text-zinc-400 font-mono">
-          <span>${lang || 'code'}</span>
+          <span>${escapeHtml(lang || 'code')}</span>
           <button 
             type="button" 
             data-code="${encodeURIComponent(text)}" 

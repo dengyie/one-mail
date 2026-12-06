@@ -150,18 +150,21 @@ async function extractWithCloudflareAI(
 async function saveExtractMetadata(
     env: Bindings,
     message_id: string | null,
-    result: ExtractResult
+    result: ExtractResult,
+    address: string,
 ): Promise<void> {
+    if (!message_id) return;
     try {
         const metadata = JSON.stringify({
             ai_extract: result,
             extracted_at: new Date().toISOString()
         });
 
-        // Update the raw_mails record with metadata
+        // Scope by both message_id and address so multi-recipient deliveries
+        // with the same Message-ID never overwrite another mailbox's metadata.
         await env.DB.prepare(
-            `UPDATE raw_mails SET metadata = ? WHERE message_id = ?`
-        ).bind(metadata, message_id).run();
+            `UPDATE raw_mails SET metadata = ? WHERE message_id = ? AND address COLLATE NOCASE = ?`
+        ).bind(metadata, message_id, address).run();
     } catch (e) {
         console.error('AI extraction metadata save error:', e);
     }
@@ -294,7 +297,7 @@ export async function extractEmailInfo(
                 return null;
             }
             const result: ExtractResult = { type: 'auth_code', result: code, result_text: '' };
-            await saveExtractMetadata(env, message_id, result);
+            await saveExtractMetadata(env, message_id, result, address);
             console.log(`Regex code extraction completed for ${message_id}`);
             return result;
         }
@@ -308,7 +311,7 @@ export async function extractEmailInfo(
 
         // If extraction found something useful, save it to database
         if (result.type !== 'none' && result.result) {
-            await saveExtractMetadata(env, message_id, result);
+            await saveExtractMetadata(env, message_id, result, address);
             console.log(`AI extraction completed for ${message_id}: ${result.type}`);
         }
         return result;

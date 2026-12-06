@@ -34,10 +34,20 @@ const getS3Client = (c: Context<HonoCustomType>) => {
     });
 }
 
+const SAFE_S3_KEY_RE = /^[A-Za-z0-9._-]{1,255}$/;
+
+const parseSafeS3Key = (raw: unknown): string | null => {
+    if (typeof raw !== "string") return null;
+    if (raw === "." || raw === ".." || !SAFE_S3_KEY_RE.test(raw)) return null;
+    return raw;
+};
+
 export default {
     getSignedGetUrl: async (c: Context<HonoCustomType>) => {
         const { address } = c.get("jwtPayload")
-        const { key } = await c.req.json()
+        const body = await c.req.json().catch(() => ({})) as { key?: unknown };
+        const key = parseSafeS3Key(body?.key);
+        if (!key) return c.text("Invalid attachment key", 400);
         const client = getS3Client(c);
         const url = await getSignedUrl(
             client,
@@ -51,7 +61,9 @@ export default {
     },
     getSignedPutUrl: async (c: Context<HonoCustomType>) => {
         const { address } = c.get("jwtPayload")
-        const { key } = await c.req.json()
+        const body = await c.req.json().catch(() => ({})) as { key?: unknown };
+        const key = parseSafeS3Key(body?.key);
+        if (!key) return c.text("Invalid attachment key", 400);
         const client = getS3Client(c);
         const url = await getSignedUrl(
             client,
@@ -83,7 +95,9 @@ export default {
     },
     deleteKey: async (c: Context<HonoCustomType>) => {
         const { address } = c.get("jwtPayload")
-        const { key } = await c.req.json()
+        const body = await c.req.json().catch(() => ({})) as { key?: unknown };
+        const key = parseSafeS3Key(body?.key);
+        if (!key) return c.text("Invalid attachment key", 400);
         const client = getS3Client(c);
         await client.send(
             new DeleteObjectCommand({

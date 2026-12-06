@@ -260,4 +260,41 @@ export default {
             jwt: jwt
         })
     },
+    changePassword: async (c: Context<HonoCustomType>) => {
+        const msgs = i18n.getMessagesbyContext(c);
+        const userPayload = c.get("userPayload");
+        if (!userPayload?.user_id) {
+            return c.text(msgs.UserTokenExpiredMsg, 401);
+        }
+        const body = await c.req.json().catch(() => ({})) as {
+            old_password?: unknown;
+            current_password?: unknown;
+            new_password?: unknown;
+        };
+        const oldPassword = typeof body.old_password === "string"
+            ? body.old_password
+            : (typeof body.current_password === "string" ? body.current_password : "");
+        const newPassword = typeof body.new_password === "string" ? body.new_password : "";
+        if (!oldPassword || !newPassword || newPassword.length < 6 || newPassword.length > 1024) {
+            return c.text(msgs.InvalidInputMsg, 400);
+        }
+        const record = await c.env.DB.prepare(
+            `SELECT id, password FROM users WHERE id = ?`
+        ).bind(userPayload.user_id).first<{ id: number; password: string }>();
+        if (!record || typeof record.password !== "string") {
+            return c.text(msgs.UserNotFoundMsg, 404);
+        }
+        const verification = await verifyPassword(oldPassword, record.password);
+        if (!verification.valid) {
+            return c.text(msgs.InvalidEmailOrPasswordMsg, 400);
+        }
+        const storedPassword = await hashPasswordForStorage(newPassword);
+        const { success } = await c.env.DB.prepare(
+            `UPDATE users SET password = ?, updated_at = datetime('now') WHERE id = ?`
+        ).bind(storedPassword, userPayload.user_id).run();
+        if (!success) {
+            return c.text(msgs.OperationFailedMsg, 500);
+        }
+        return c.json({ success: true });
+    },
 }

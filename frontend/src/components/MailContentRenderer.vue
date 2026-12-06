@@ -232,7 +232,7 @@ onBeforeUnmount(() => {
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-200/60 dark:border-zinc-800/60">
       <div class="flex flex-wrap items-center gap-1.5">
         <n-tag size="small" type="info" :bordered="false">ID: {{ mail.id }}</n-tag>
-        <n-tag size="small" :bordered="false">{{ utcToLocalDate(mail.created_at, useUTCDate.value) }}</n-tag>
+        <n-tag size="small" :bordered="false">{{ utcToLocalDate(mail.created_at, useUTCDate) }}</n-tag>
         <n-tag size="small" type="info" :bordered="false" class="max-w-[200px] truncate">
           FROM: {{ mail.source }}
         </n-tag>
@@ -359,7 +359,7 @@ onBeforeUnmount(() => {
     <!-- 邮件内容主体 -->
     <div class="mail-content rounded-xl overflow-hidden" :class="{ 'dark-mode': isDark }">
       <pre v-if="showTextMail" class="mail-text p-4 bg-zinc-50 dark:bg-zinc-900/50 rounded-xl border border-zinc-200/60 dark:border-zinc-800/60">{{ mail.text }}</pre>
-      <iframe v-else-if="useIframeShowMail" :srcdoc="processedMail.message" class="mail-iframe rounded-xl border border-zinc-200/60 dark:border-zinc-800/60">
+      <iframe v-else-if="useIframeShowMail" :srcdoc="processedMail.message" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" class="mail-iframe rounded-xl border border-zinc-200/60 dark:border-zinc-800/60">
       </iframe>
       <ShadowHtmlComponent v-else :key="mail.id" :htmlContent="processedMail.message" :isDark="isDark" class="mail-html" />
     </div>
@@ -371,7 +371,7 @@ onBeforeUnmount(() => {
     <n-drawer-content :title="mail.subject" closable>
       <div class="fullscreen-mail-content text-left" :class="{ 'dark-mode': isDark }">
         <pre v-if="showTextMail" class="mail-text">{{ mail.text }}</pre>
-        <iframe v-else-if="useIframeShowMail" :srcdoc="processedMail.message" class="mail-iframe">
+        <iframe v-else-if="useIframeShowMail" :srcdoc="processedMail.message" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" class="mail-iframe">
         </iframe>
         <ShadowHtmlComponent v-else :key="mail.id" :htmlContent="processedMail.message" :isDark="isDark" class="mail-html" />
       </div>

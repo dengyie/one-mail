@@ -10,7 +10,7 @@ import { getRouterPathWithLang } from '../../utils'
 import { clearLocalAddressCache } from '../../utils/address-cache'
 
 const {
-    jwt, auth, userJwt, userOauth2SessionState, userOauth2SessionClientID,
+    jwt, auth, adminAuth, userJwt, userOauth2SessionState, userOauth2SessionClientID,
     addressPassword, unifiedApiKey,
     settings, showAddressCredential, loading, openSettings
 } = useGlobalState()
@@ -30,6 +30,7 @@ const logout = async () => {
     // C3：与 Admin/UserSettings 一致，退出时清空全部鉴权凭据，防共享设备残留。
     jwt.value = '';
     auth.value = '';
+    adminAuth.value = '';
     userJwt.value = '';
     addressPassword.value = '';
     userOauth2SessionState.value = '';
@@ -50,6 +51,7 @@ const deleteAccount = async () => {
         // C3：删除地址即登出，同样清空全部凭据。
         jwt.value = '';
         auth.value = '';
+        adminAuth.value = '';
         userJwt.value = '';
         addressPassword.value = '';
         userOauth2SessionState.value = '';

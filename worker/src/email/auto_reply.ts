@@ -10,9 +10,10 @@ import { getBooleanValue, normalizeAddressDomain } from "../utils";
 function matchSender(from: string, sourcePrefix: string | undefined): boolean {
     if (!sourcePrefix) return true;
     if (sourcePrefix.startsWith("/") && sourcePrefix.endsWith("/") && sourcePrefix.length > 2) {
+        if (sourcePrefix.length > 128) return false;
         try {
             const regex = new RegExp(sourcePrefix.slice(1, -1));
-            return regex.test(from);
+            return regex.test(from.slice(0, 320));
         } catch (error) {
             console.error("Invalid regex in source_prefix:", sourcePrefix, error);
             return false;
@@ -21,14 +22,26 @@ function matchSender(from: string, sourcePrefix: string | undefined): boolean {
     return from.startsWith(sourcePrefix);
 }
 
+const isAutoSubmittedOrBulk = (message: ForwardableEmailMessage, toAddress: string): boolean => {
+    const autoSubmitted = message.headers.get("Auto-Submitted")?.trim().toLowerCase();
+    if (autoSubmitted && autoSubmitted !== "no") return true;
+    const precedence = message.headers.get("Precedence")?.trim().toLowerCase();
+    if (precedence && ["bulk", "list", "junk", "auto_reply"].includes(precedence)) return true;
+    const fromLower = (message.from || "").trim().toLowerCase();
+    if (!fromLower || fromLower === "<>" || fromLower.startsWith("mailer-daemon@") || fromLower.startsWith("postmaster@")) {
+        return true;
+    }
+    return fromLower === toAddress.trim().toLowerCase();
+};
+
 export const auto_reply = async (
     message: ForwardableEmailMessage,
     env: Bindings,
     toAddress: string = normalizeAddressDomain(message.to)
 ): Promise<void> => {
     const message_id = message.headers.get("Message-ID");
-    // auto reply email
-    if (getBooleanValue(env.ENABLE_AUTO_REPLY) && message_id) {
+    // auto reply email (enforce RFC 3834 loop suppression)
+    if (getBooleanValue(env.ENABLE_AUTO_REPLY) && message_id && !isAutoSubmittedOrBulk(message, toAddress)) {
         try {
             const results = await env.DB.prepare(
                 `SELECT * FROM auto_reply_mails where address = ? and enabled = 1`
@@ -39,6 +52,7 @@ export const auto_reply = async (
                 }
                 const msg = createMimeMessage();
                 msg.setHeader("In-Reply-To", message_id);
+                msg.setHeader("Auto-Submitted", "auto-replied");
                 msg.setSender({
                     name: results.name || results.address,
                     addr: results.address

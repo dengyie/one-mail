@@ -1,5 +1,7 @@
 """Decode authoritative Worker D1 exhaustion without guessing from usage counters."""
 from datetime import datetime, timedelta, timezone
+import threading
+import time
 
 import requests
 
@@ -10,6 +12,35 @@ class DatabaseQuotaExceeded(RuntimeError):
         self.retry_at = retry_at
         reset = datetime.fromtimestamp(retry_at, timezone.utc).isoformat()
         super().__init__(f"{code}: database sync paused until {reset}")
+
+
+class D1QuotaGate:
+    """Process-wide shared pause deadline across poll, IDLE, mutation, and outbound loops."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._paused_until: float = 0.0
+
+    def record(self, retry_at: float | None, now: float | None = None) -> float:
+        if retry_at is None:
+            return self.paused_until(now=now)
+        with self._lock:
+            self._paused_until = max(self._paused_until, float(retry_at))
+            return self._paused_until
+
+    def paused_until(self, now: float | None = None) -> float | None:
+        current = time.time() if now is None else now
+        with self._lock:
+            if self._paused_until > current:
+                return self._paused_until
+            return None
+
+    def reset(self) -> None:
+        with self._lock:
+            self._paused_until = 0.0
+
+
+SHARED_QUOTA_GATE = D1QuotaGate()
 
 
 def database_quota_error(response: requests.Response, now: float) -> DatabaseQuotaExceeded | None:

@@ -72,7 +72,7 @@ export const resolveScopedEmailFilter = async (
         }
         const base = buildEmailFilters(q);
         return {
-            where: `(${base.where}) AND emails.to_addr COLLATE NOCASE = ?`,
+            where: `(${base.where}) AND emails.source = 'cf_routing' AND emails.to_addr COLLATE NOCASE = ?`,
             params: [...base.params, addressAuth.address.toLowerCase()],
         };
     }
@@ -130,7 +130,8 @@ export const checkRowAccess = async (
 
     const addressAuth = c.get("addressAuth");
     if (addressAuth) {
-        return (row.to_addr ?? "").toLowerCase() === addressAuth.address.toLowerCase();
+        return row.source === "cf_routing"
+            && (row.to_addr ?? "").toLowerCase() === addressAuth.address.toLowerCase();
     }
 
     const key = c.get("apiKey");

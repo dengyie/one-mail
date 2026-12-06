@@ -14,6 +14,16 @@ _logger = logging.getLogger(__name__)
 _logger.setLevel(logging.INFO)
 
 
+def _decode_header_safe(raw) -> str:
+    if not raw:
+        return ""
+    try:
+        decoded = str(email.header.make_header(email.header.decode_header(str(raw))))
+    except Exception:
+        decoded = str(raw)
+    return decoded.replace("\r", "").replace("\n", " ").strip()
+
+
 def _safe_decode_payload(payload, charset):
     if payload is None:
         return ""
@@ -44,7 +54,9 @@ class CustomSMTPHandler:
         if len(envelope.rcpt_tos) != 1:
             return '500 Only one recipient allowed'
         # Only one recipient allowed
-        to_mail = envelope.rcpt_tos[0]
+        to_mail = str(envelope.rcpt_tos[0] or "").replace("\r", "").replace("\n", "").strip()
+        if not to_mail:
+            return '500 Invalid recipient'
         # Parse email
         msg = email.message_from_string(envelope.content)
         content_list = []
@@ -87,15 +99,11 @@ class CustomSMTPHandler:
             content_list,
             key=lambda x: (x["type"] == "text/html", len(x["value"]))
         )
-        from_name, _ = email.utils.parseaddr(
-            str(email.header.make_header(
-                email.header.decode_header(msg['From'])
-            ))
-        )
+        from_name, _ = email.utils.parseaddr(_decode_header_safe(msg.get("From")))
         to_mail_map = {}
-        for to in str(email.header.make_header(
-            email.header.decode_header(msg['To'])
-        )).split(","):
+        for to in _decode_header_safe(msg.get("To")).split(","):
+            if not to.strip():
+                continue
             tmp_to_name, tmp_to_mail = email.utils.parseaddr(to)
             to_mail_map[tmp_to_mail] = tmp_to_name
         _logger.info(f"Parsed mail from {from_name} to {to_mail_map}")
@@ -103,23 +111,23 @@ class CustomSMTPHandler:
         send_body = {
             "token": session.auth_data.password.decode(),
             "from_name": from_name,
-            "to_name": to_mail_map.get(to_mail),
+            "to_name": to_mail_map.get(to_mail) or "",
             "to_mail": to_mail,
-            "subject": str(email.header.make_header(
-                email.header.decode_header(msg['Subject'])
-            )),
+            "subject": _decode_header_safe(msg.get("Subject")),
             "is_html": body["type"] == "text/html",
             "content": body["value"],
         }
         _logger.info(f"Send mail {dict(send_body, token='***')}")
         try:
-            res = httpx.post(
-                f"{settings.proxy_url}/external/api/send_mail",
-                json=send_body, headers={
-                    "Content-Type": "application/json",
-                    "x-one-mail-client": "smtp-proxy",
-                }
-            )
+            async with httpx.AsyncClient(timeout=settings.imap_http_timeout) as client:
+                res = await client.post(
+                    f"{settings.proxy_url}/external/api/send_mail",
+                    json=send_body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-one-mail-client": "smtp-proxy",
+                    },
+                )
             if res.status_code != 200:
                 _logger.error(
                     "Failed to send mail "

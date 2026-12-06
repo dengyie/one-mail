@@ -1,6 +1,6 @@
 # 设计文档：以已接入外部邮箱身份发信（外部账号发送）
 
-> 状态：设计稿（尚未实现）
+> 状态：已上线（基础链路 + 附件发送，见 §14）
 > 关联：[[send-mail-workbench.md]]（发信工作台，已上线）、[[provider-message-identity-upgrade.md]]（provider 身份）、[[unified-inbox-sharding.md]]（分片）
 > 目标读者：实现 agent + review agent
 
@@ -272,3 +272,35 @@ OAuth2 发送适配器（实现在 `aggregator/src/one_mail_agg/oauth_sender.py`
 1. **Gmail 线上 scope 实际值**（决定 P0 走「免重新授权」还是「重新授权」分支）——需读 D1 `OAUTH2_SETTINGS_KEY`。
 2. **自定义 IMAP 的 SMTP host/port** 是否需要用户自助配置，还是仅支持已知服务商（QQ/163）——影响 `AccountConfig` 字段设计。
 3. **发出的邮件是否要本地归档进 `emails` 的「已发送」**（决策 5 的可选项）——涉及前端「我发出的」tab 是否合并展示外部账号发送。
+
+## 14. 附件发送（2026-12 已实现）
+
+外部账号发信的附件走「存储中转 + 引用传递」，Worker 与聚合器都不把文件字节塞进 D1：
+
+1. 前端选文件后立即 `POST /api/outbound_attachments`（原始字节，非 multipart/base64），Worker 生成 `storage_key`、写对象存储、落一行 `outbound_attachments`，只回 `{ id, name, size, mime_type }`（不回 key）。
+2. 发信时请求体只带 `attachments: [{ id }]`，`request_hash` 纳入排序后的 `attachment_ids`。
+3. Worker 在入队时把行绑定到 job，并把**服务端解析出的元数据（含 `storage_key`）**写进 `payload_json`；客户端永远看不到 key。
+4. 聚合器在**任何 SMTP/Graph 调用之前**串行取回字节并 `add_attachment`；取回失败发生在发送前，因此可以安全重试。
+
+限额（三层一致）：单文件 10 MiB、单次最多 10 个、合计 15 MiB（base64 后约 20 MiB，低于各服务商 25 MB 上限）。待发配额：每用户 20 个未绑定文件 / 60 MiB。孤儿对象 48h 后由 retention 回收。
+
+错误语义：
+
+| 场景 | 返回 | 前端行为 |
+|---|---|---|
+| 单文件超限 | `413` + `attachment_too_large` | 提示换小文件 |
+| 待发配额满 | `429` + `pending_quota_exceeded` | 提示先删旧附件 |
+| 文件名过长（编码后 >1024） | `400 filename too long` | 通用失败 |
+| 存储暂不可用 | `503` + `retry-after` | 提示稍后重试 |
+
+`DELETE /api/outbound_attachments/:id`：幂等，204；行已绑 job / 已消费 / 非本人一律 204（不可探测）。前端在删除、取消上传、切换发件身份、组件卸载时清理。
+
+生命周期与一致性：
+
+- 入队用**同一 D1 batch** 完成「条件 INSERT（仍恰好 N 行可绑才写 job）」+「条件 UPDATE 绑定」+ 完整性校验，唯一索引冲突整批回滚，不产生悬空 `job_id`。
+- 终态（`succeeded` / `failed` / `unsupported`）清理顺序固定为：先登记 GC 意图 → 标记 `consumed_at` → 删对象 → 删两行。没删成功的对象由 `attachment_gc` 继续持有。
+- GC 的引用扫描失败时**整轮跳过**（fail-closed），只有「分片没有该表」才允许继续；避免误删仍被引用的对象。
+- 聚合器取件有总预算（60s 租约里最多用 30s），超预算在**发送前**抛可重试错误；严禁并发取件（存储服务是单机 loopback）。
+- 旧聚合器 + 新 Worker 会静默丢附件，因此上线顺序必须是 **D1 迁移 → 聚合器 → Worker → 前端**；聚合器侧另有「声明了附件但没有字节即拒绝发送」的安全阀兜底。
+
+明确不支持：`graph_outlook`（Graph `sendMail` 无附件序列化）与 `agently`（agent.qq.com REST 无附件通道）。Worker 对这两类直接 400，前端隐藏上传区并给出说明。默认地址（`/api/send_mail`）路径不带附件能力。

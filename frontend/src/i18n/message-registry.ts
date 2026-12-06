@@ -694,6 +694,10 @@ export const MESSAGE_REGISTRY = {
       "en": "Copied successfully",
       "zh": "复制成功"
     },
+    "invalidLink": {
+      "en": "Invalid link",
+      "zh": "无效链接"
+    },
     "open": {
       "en": "Open",
       "zh": "打开"
@@ -897,6 +901,56 @@ export const MESSAGE_REGISTRY = {
     "providerId": {
       "en": "Provider ID",
       "zh": "服务商 ID"
+    }
+  },
+  "components.FileDropzone": {
+    "dropMany": {
+      "en": "Drag & drop files here, or",
+      "zh": "拖拽文件到此处，或"
+    },
+    "dropOne": {
+      "en": "Drag & drop a file here, or",
+      "zh": "拖拽文件到此处，或"
+    },
+    "browse": {
+      "en": "browse",
+      "zh": "点击选择"
+    },
+    "anyType": {
+      "en": "Any file type",
+      "zh": "任意文件类型"
+    },
+    "accepts": {
+      "en": "Accepts {accept}",
+      "zh": "支持 {accept}"
+    },
+    "upTo": {
+      "en": "up to {max} MB",
+      "zh": "最大 {max} MB"
+    },
+    "rejectedSize": {
+      "en": "{name} is larger than {max} MB",
+      "zh": "{name} 超过 {max} MB"
+    },
+    "rejectedType": {
+      "en": "{name} is not an accepted file type",
+      "zh": "{name} 不是支持的文件类型"
+    },
+    "uploading": {
+      "en": "Uploading…",
+      "zh": "上传中…"
+    },
+    "uploaded": {
+      "en": "Uploaded",
+      "zh": "已上传"
+    },
+    "uploadFailed": {
+      "en": "Upload failed",
+      "zh": "上传失败"
+    },
+    "remove": {
+      "en": "Remove {name}",
+      "zh": "删除 {name}"
     }
   },
   "components.AddressSelect": {
@@ -2165,6 +2219,70 @@ export const MESSAGE_REGISTRY = {
     "tooLarge": {
       "en": "Too large file, please upload file less than 1MB.",
       "zh": "文件过大, 请上传小于1MB的文件。"
+    },
+    "attachments": {
+      "en": "Attachments",
+      "zh": "附件"
+    },
+    "attachmentHint": {
+      "en": "Each file ≤ 10 MB · up to 10 files · 15 MB total",
+      "zh": "单个文件 ≤ 10 MB · 最多 10 个 · 合计 ≤ 15 MB"
+    },
+    "attachmentUnsupported": {
+      "en": "This mailbox provider (Outlook Graph / Agent Mail) does not support outbound attachments yet.",
+      "zh": "当前邮箱服务商（Outlook Graph / Agent Mail）暂不支持外发附件。"
+    },
+    "attachmentCountExceeded": {
+      "en": "You can attach at most 10 files.",
+      "zh": "最多只能添加 10 个附件。"
+    },
+    "attachmentTotalExceeded": {
+      "en": "Attachments cannot exceed 15 MB in total.",
+      "zh": "附件合计不能超过 15 MB。"
+    },
+    "attachmentSingleExceeded": {
+      "en": "Each attachment must be 10 MB or smaller.",
+      "zh": "单个附件不能超过 10 MB。"
+    },
+    "attachmentWaitUploading": {
+      "en": "Wait for attachments to finish uploading before sending.",
+      "zh": "请等待附件上传完成后再发送。"
+    },
+    "attachmentFixFailed": {
+      "en": "Remove or retry failed attachments before sending.",
+      "zh": "请先删除或重试上传失败的附件。"
+    },
+    "attachmentUploadFailed": {
+      "en": "Attachment upload failed. Please retry.",
+      "zh": "附件上传失败，请重试。"
+    },
+    "attachmentUploadUnavailable": {
+      "en": "Attachment storage is temporarily unavailable. Please retry later.",
+      "zh": "附件存储暂时不可用，请稍后重试。"
+    },
+    "attachmentTooLarge": {
+      "en": "The file is too large. Each attachment must be 10 MB or smaller.",
+      "zh": "文件过大，单个附件不能超过 10 MB。"
+    },
+    "attachmentRemoveUploading": {
+      "en": "Wait for the upload to finish before removing this attachment.",
+      "zh": "请等待上传完成后再删除该附件。"
+    },
+    "attachmentQuotaExceeded": {
+      "en": "Too many pending attachments. Delete some old attachments and retry.",
+      "zh": "待发附件过多，请删除旧附件后重试。"
+    },
+    "attachmentDeleteFailed": {
+      "en": "Removed locally, but the server cleanup failed. It will be reclaimed automatically.",
+      "zh": "附件已在本地移除，但服务端清理失败，稍后会自动回收。"
+    },
+    "externalSendFailed": {
+      "en": "Sending failed. Please retry.",
+      "zh": "邮件发送失败，请稍后重试。"
+    },
+    "attachmentRetryRequired": {
+      "en": "This attachment was cleared by the failed send. Please attach it again.",
+      "zh": "本次发送未成功，附件已被清理，请重新上传。"
     }
   },
   "views.index.SendWorkbench": {

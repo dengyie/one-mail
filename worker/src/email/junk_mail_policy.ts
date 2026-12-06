@@ -54,6 +54,9 @@ export const isJunkMailByHeaders = (
     const passed = new Set<string>();
     const existing = new Set<string>();
 
+    // Only trust the topmost Authentication-Results header added by the
+    // receiving MTA; lower headers can be forged by the sender.
+    let seenAuthResults = false;
     for (const header of headers) {
         const key = header["key"]?.toLowerCase();
         const value = header["value"];
@@ -66,7 +69,8 @@ export const isJunkMailByHeaders = (
             continue;
         }
 
-        if (key !== "authentication-results") continue;
+        if (key !== "authentication-results" || seenAuthResults) continue;
+        seenAuthResults = true;
 
         for (const { method, result, version } of parseAuthenticationResults(value)) {
             if (method !== "spf" && method !== "dkim" && method !== "dmarc") continue;

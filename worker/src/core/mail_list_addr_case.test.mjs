@@ -75,7 +75,7 @@ test("mail-list 读侧把入参归一成规范形后命中小写存量行", asyn
 
 test("DELETE/清理路径对混合大小写行保持 NOCASE 容错（源码契约锁）", () => {
   const read = (p) => readFileSync(fileURLToPath(new URL(p, import.meta.url)), "utf8");
-  const common = read("../common.ts");
+  const common = [read("../core/cleanup_service.ts"), read("../email/integrations.ts")].join("\n");
   const addressApi = read("../admin_api/address_api.ts");
   const adminMail = read("../admin_api/admin_mail_api.ts");
   const emailIndex = read("../email/index.ts");
@@ -93,7 +93,7 @@ test("DELETE/清理路径对混合大小写行保持 NOCASE 容错（源码契�
 });
 
 test("webhook 邮件 id 查找绑定前归一（源码契约锁）", () => {
-  const common = readFileSync(fileURLToPath(new URL("../common.ts", import.meta.url)), "utf8");
+  const common = readFileSync(fileURLToPath(new URL("../email/integrations.ts", import.meta.url)), "utf8");
   assert.ok(
     common.includes(").bind(normalizeRawMailAddress(address), message_id).first<string>(\"id\")"),
     "webhook mailId lookup must normalize the address bind",

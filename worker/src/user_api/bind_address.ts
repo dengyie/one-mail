@@ -19,9 +19,9 @@ const UserBindAddressModule = {
         if (!address_id || !user_id) {
             return c.text(msgs.NoAddressOrUserTokenMsg, 400)
         }
-        // check if address exists
+        // check if address exists (exclude external mailbox placeholders)
         const db_address_id = await c.env.DB.prepare(
-            `SELECT id FROM address where id = ?`
+            `SELECT id FROM address where id = ? AND (source_meta IS NULL OR source_meta != 'external')`
         ).bind(address_id).first("id");
         if (!db_address_id) {
             return c.text(msgs.AddressNotFoundMsg, 400)
@@ -67,9 +67,9 @@ const UserBindAddressModule = {
         if (!address_id || !user_id) {
             return c.text(msgs.InvalidAddressOrUserTokenMsg, 400)
         }
-        // check if address exists
+        // check if address exists (exclude external mailbox placeholders)
         const db_address_id = await c.env.DB.prepare(
-            `SELECT id FROM address where id = ?`
+            `SELECT id FROM address where id = ? AND (source_meta IS NULL OR source_meta != 'external')`
         ).bind(address_id).first("id");
         if (!db_address_id) {
             return c.text(msgs.AddressNotFoundMsg, 400)
@@ -100,7 +100,7 @@ const UserBindAddressModule = {
         const params = [String(user_id)];
         const fromQuery = ` FROM address a`
             + ` JOIN users_address ua ON ua.address_id = a.id`
-            + ` WHERE ua.user_id = ?`;
+            + ` WHERE ua.user_id = ? AND (a.source_meta IS NULL OR a.source_meta != 'external')`;
         return await handleListQuery(
             c,
             `SELECT a.*,`
@@ -137,7 +137,7 @@ const UserBindAddressModule = {
             + ` FROM address a `
             + ` JOIN users_address ua `
             + ` ON ua.address_id = a.id `
-            + ` WHERE ua.user_id = ?`
+            + ` WHERE ua.user_id = ? AND (a.source_meta IS NULL OR a.source_meta != 'external')`
             + ` ORDER BY a.id DESC`
         ).bind(user_id).all<{
             id: number;
@@ -164,9 +164,9 @@ const UserBindAddressModule = {
         if (!db_user_id) {
             return c.text(msgs.AddressNotBindedMsg, 400)
         }
-        // generate jwt
+        // generate jwt (external mailbox placeholders cannot mint address JWTs)
         const row = await c.env.DB.prepare(
-            `SELECT id, name FROM address WHERE id = ? `
+            `SELECT id, name FROM address WHERE id = ? AND (source_meta IS NULL OR source_meta != 'external')`
         ).bind(address_id).first<{ id: number; name: string }>();
         if (!row || typeof row.name !== "string" || !Number.isInteger(row.id) || row.id <= 0) {
             return c.text(msgs.AddressNotFoundMsg, 400);
@@ -183,9 +183,9 @@ const UserBindAddressModule = {
         const msgs = i18n.getMessagesbyContext(c);
         const { user_id } = c.get("userPayload");
         const { address_id, target_user_email } = await c.req.json();
-        // check if address exists
+        // check if address exists (external mailbox placeholders cannot be transferred)
         const address = await c.env.DB.prepare(
-            `SELECT name FROM address where id = ?`
+            `SELECT name FROM address where id = ? AND (source_meta IS NULL OR source_meta != 'external')`
         ).bind(address_id).first<string>("name");
         if (!address) {
             return c.text(msgs.AddressNotFoundMsg, 400)

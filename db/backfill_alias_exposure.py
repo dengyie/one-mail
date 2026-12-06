@@ -71,13 +71,30 @@ def curl_json(
     timeout: int = 120,
 ) -> dict[str, Any]:
     command = ["curl", "-sS", "-m", str(timeout), "-X", method, "-w", "\n%{http_code}", url]
-    for key, value in headers.items():
-        command += ["-H", f"{key}: {value}"]
     body: str | None = None
     if payload is not None:
         body = json.dumps(payload)
         command += ["-H", "content-type: application/json", "--data-binary", "@-"]
-    completed = subprocess.run(command, input=body, capture_output=True, text=True)
+    header_file: str | None = None
+    try:
+        if headers:
+            fd, header_file = tempfile.mkstemp(prefix="backfill-hdr-", suffix=".cfg")
+            try:
+                os.chmod(header_file, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                for key, value in headers.items():
+                    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+                    handle.write(f'-H "{key}: {escaped}"\n')
+            command += ["-K", header_file]
+        completed = subprocess.run(command, input=body, capture_output=True, text=True)
+    finally:
+        if header_file:
+            try:
+                os.unlink(header_file)
+            except OSError:
+                pass
     if completed.returncode != 0:
         raise HttpError(0, completed.stderr.strip() or "curl failed")
     raw, _, status_text = completed.stdout.rpartition("\n")

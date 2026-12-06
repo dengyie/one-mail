@@ -53,6 +53,7 @@ export const remoteListPages = async (
                 body: {
                     account_ids: state.scope.account_ids, source: input.rest.source,
                     unread: input.rest.unread, starred: input.rest.starred, q: input.rest.q,
+                    has_attachments: input.rest.has_attachments,
                     since: input.rest.since, until: input.rest.until, to_addr: input.rest.to_addr,
                     limit: pageSize, cursor: state.cursor,
                     // P4 熔断 degraded 档：远端 COUNT 直接关闭（80%+），列表继续。

@@ -3,6 +3,9 @@ export interface ApiKeyRow {
     allowed_sources: string | null; allowed_accounts: string | null; enabled: number;
 }
 
+const LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
+const lastUsedWriteAt = new Map<string, number>();
+
 export async function hashKey(key: string): Promise<string> {
     const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
     return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -14,8 +17,17 @@ export async function lookupKey(env: Bindings, key: string): Promise<ApiKeyRow |
         `SELECT * FROM api_keys WHERE key_hash = ? AND enabled = 1`
     ).bind(hash).first() as ApiKeyRow | null;
     if (row) {
-        env.DB.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`)
-            .bind(Date.now(), row.id).run().catch(() => {});
+        const now = Date.now();
+        const prev = lastUsedWriteAt.get(row.id) ?? 0;
+        if (now - prev >= LAST_USED_THROTTLE_MS) {
+            if (lastUsedWriteAt.size >= 1000 && !lastUsedWriteAt.has(row.id)) {
+                const oldest = lastUsedWriteAt.keys().next().value;
+                if (oldest !== undefined) lastUsedWriteAt.delete(oldest);
+            }
+            lastUsedWriteAt.set(row.id, now);
+            env.DB.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`)
+                .bind(now, row.id).run().catch(() => {});
+        }
     }
     return row;
 }

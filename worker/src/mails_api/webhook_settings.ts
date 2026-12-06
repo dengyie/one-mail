@@ -46,11 +46,15 @@ async function saveWebhookSettings(c: Context<HonoCustomType>): Promise<Response
 }
 
 async function testWebhookSettings(c: Context<HonoCustomType>): Promise<Response> {
+    const msgs = i18n.getMessagesbyContext(c);
     const settings = await c.req.json<WebhookSettings>();
     const { address } = c.get("jwtPayload");
-    // random raw email
+    const adminSettings = await c.env.KV.get<AdminWebhookSettings>(CONSTANTS.WEBHOOK_KV_SETTINGS_KEY, "json");
+    if (adminSettings?.enableAllowList && !adminSettings?.allowList.includes(address)) {
+        return c.text(msgs.WebhookNotAllowedForUserMsg, 403);
+    }
     const mailRow = await c.env.DB.prepare(
-        `SELECT * FROM raw_mails WHERE address = ? ORDER BY RANDOM() LIMIT 1`
+        `SELECT * FROM raw_mails WHERE address = ? ORDER BY id DESC LIMIT 1`
     ).bind(address).first<RawMailRow>();
     const mailId = mailRow?.id;
     const raw = mailRow ? await resolveRawEmail(mailRow) : "";

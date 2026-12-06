@@ -461,3 +461,18 @@ test('CLI operator guards, bounded options and env-only credential alternatives'
     assert.match(help, /PRIMARY_API_KEY/); assert.match(help, /source-quiesced/);
     assert.equal(digest(email('a')), digest({ ...email('a') }));
 });
+
+test('EMAIL_COLUMNS matches db/schema.sql and db/shard-schema.sql emails columns', async t => {
+    const schemaCols = (file) => {
+        const db = new DatabaseSync(':memory:');
+        t.after(() => db.close());
+        const sql = fs.readFile(new URL(file, import.meta.url), 'utf8');
+        return sql.then((text) => {
+            db.exec(text);
+            return db.prepare('PRAGMA table_info(emails)').all().map((row) => row.name).sort();
+        });
+    };
+    const expected = [...EMAIL_COLUMNS].sort();
+    assert.deepEqual(await schemaCols('schema.sql'), expected);
+    assert.deepEqual(await schemaCols('shard-schema.sql'), expected);
+});

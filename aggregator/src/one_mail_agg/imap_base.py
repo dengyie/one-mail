@@ -90,6 +90,7 @@ def fetch_new_messages(client, account: AccountConfig, folder: str, state: SyncS
     known_v = state.get_uidvalidity(account.id, folder)
     if known_v is not None and known_v != uidvalidity:
         state.set_uidvalidity(account.id, folder, uidvalidity)
+        state.set_last_uid(account.id, folder, 0)
         last_uid = 0
     elif known_v is None:
         state.set_uidvalidity(account.id, folder, uidvalidity)

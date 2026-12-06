@@ -158,7 +158,7 @@ const clearSentItems = async (c: Context<HonoCustomType>) => {
 const showPassword = async (c: Context<HonoCustomType>) => {
     const { id } = c.req.param();
     const row = await c.env.DB.prepare(
-        `SELECT id, name FROM address WHERE id = ? `
+        `SELECT id, name FROM address WHERE id = ? AND (source_meta IS NULL OR source_meta != 'external')`
     ).bind(id).first<{ id: number; name: string }>();
     if (!row || typeof row.name !== "string" || !Number.isInteger(row.id) || row.id <= 0) {
         return c.text(i18n.getMessagesbyContext(c).AddressNotFoundMsg, 404);
@@ -181,6 +181,12 @@ const resetPassword = async (c: Context<HonoCustomType>) => {
         checkUserPassword(password);
     } catch {
         return c.text(msgs.NewPasswordRequiredMsg, 400);
+    }
+    const target = await c.env.DB.prepare(
+        `SELECT id FROM address WHERE id = ? AND (source_meta IS NULL OR source_meta != 'external')`
+    ).bind(id).first<{ id: number }>();
+    if (!target) {
+        return c.text(msgs.AddressNotFoundMsg, 404);
     }
     const storedPassword = await hashPasswordForStorage(password);
     const { success } = await c.env.DB.prepare(

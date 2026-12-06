@@ -30,54 +30,44 @@ from .state import SyncState
 from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from_config
 from .normalize import normalize_message
 from .uploader import upload_emails
-from .imap_base import BATCH_SIZE, MAX_SINGLE_BYTES
+from .imap_base import BATCH_BYTES, BATCH_SIZE, MAX_SINGLE_BYTES
 
 log = logging.getLogger("one-mail-agg")
 
-AGENTLY_UID_PREFIX = "agently:"
-AGENTLY_API_BASE = "https://api.agent.qq.com"
-AGENTLY_TOKEN_URL = "https://auth.agent.qq.com/oauth/token"
-_AGENTLY_PAGE_LIMIT = 50          # API hard cap per +list page
-_MAX_AGENTLY_MESSAGE_SCAN = 5000  # same stranding guard as graph_source
-_DEFAULT_ALIAS = "__primary__"    # placeholder resolved once per sync via /v1/me
-# 国内 API：daemon 进程环境带的 HTTPS_PROXY（7897）会把 agent.qq.com 响应改写成
-# 非 JSON/envelope 异常体（"no data object" 事故根因），requests 默认 trust_env
-# 会吃掉它。IMAP 侧的 should_use_proxy/SOCKS5 决策管不到 requests 的 env 代理，
-# 必须在每次 HTTP 调用显式置空。
-_AGENTLY_DIRECT_PROXIES = {"http": None, "https": None}
-
-_BODY_FORMAT_PLAIN = "PLAIN"
-_BODY_FORMAT_HTML = "HTML"
-_BODY_FORMAT_MARKDOWN = "MARKDOWN"
-
-
-class AgentlyError(RuntimeError):
-    """Retryable transport/API failure (mapped to sync failure/backoff upstream)."""
-
-
-class AgentlyAuthError(RuntimeError):
-    """Authorization is permanently invalid (401 after refresh); needs re-auth."""
-
-
-class AgentlyMessageMeta(NamedTuple):
-    id: str
-    received_at_ms: int | None
-    subject: str | None
-    rfc_message_id: str | None
-    dir_name: str
+from .agently_protocol import (
+    AGENTLY_API_BASE,
+    AGENTLY_TOKEN_URL,
+    AGENTLY_UID_PREFIX,
+    AgentlyAuthError,
+    AgentlyError,
+    AgentlyMessageMeta,
+    _AGENTLY_DIRECT_PROXIES,
+    _AGENTLY_PAGE_LIMIT,
+    _BODY_FORMAT_HTML,
+    _BODY_FORMAT_MARKDOWN,
+    _BODY_FORMAT_PLAIN,
+    _DIR_FOLDER_MAP,
+    _FOLDER_DIR_MAP,
+    _MAX_AGENTLY_MESSAGE_SCAN,
+    _build_mime_from_api,
+    _dir_to_folder,
+    _envelope,
+    _folder_to_dir,
+    _parse_iso_ms,
+    _send_headers,
+    agently_source_key,
+    agently_uid_key,
+)
+from .seen_pagination import apply_first_sync_or_batch_limit
 
 
 def agently_access_token(oauth: dict, on_rotated=None) -> str:
-    """Exchange the device-flow refresh_token for an access token.
+    """Exchange the device-flow refresh_token for an access token once.
 
-    Mirrors graph_access_token: rotated RTs are written back through on_rotated
-    immediately (token_store persistence failure aborts the redemption).
-    Transport-layer jitter on the token POST is retried once via
-    call_with_transport_retry — a lost response must NOT be classified as a
-    dead refresh_token (that would demand manual re-auth for nothing).
+    Single-use refresh tokens must NEVER be blindly retried after an ambiguous
+    network timeout on POST: if the first POST committed rotation on the server
+    and only the response timed out, a second POST burns the account's RT.
     """
-    from .transport_retry import call_with_transport_retry
-
     payload = {
         "grant_type": "refresh_token",
         "refresh_token": oauth["refresh_token"],
@@ -85,11 +75,12 @@ def agently_access_token(oauth: dict, on_rotated=None) -> str:
     if oauth.get("client_id"):
         payload["client_id"] = oauth["client_id"]
 
-    def _post() -> requests.Response:
-        return requests.post(AGENTLY_TOKEN_URL, data=payload, timeout=30,
-                             proxies=_AGENTLY_DIRECT_PROXIES)
-
-    r = call_with_transport_retry(_post)
+    r = requests.post(
+        AGENTLY_TOKEN_URL,
+        data=payload,
+        timeout=30,
+        proxies=_AGENTLY_DIRECT_PROXIES,
+    )
     if r.status_code in (400, 401, 403):
         raise AgentlyAuthError(
             "agently refresh_token rejected (HTTP "
@@ -114,7 +105,7 @@ def agently_access_token_locked(account: AccountConfig, config: Config | None) -
     access_token 有效期 1h，refresh_token 是否轮换由服务端决定；无论轮换与否，
     都必须与 IMAP/mutation 并发通路共享同一把进程级兑换锁。
     """
-    with redemption_lock():
+    with redemption_lock(account.id):
         refresh_rt_from_config(config, account)
         return agently_access_token(
             account.oauth,
@@ -123,44 +114,6 @@ def agently_access_token_locked(account: AccountConfig, config: Config | None) -
                 account,
             ),
         )
-
-
-def _envelope(response: requests.Response) -> dict:
-    """Parse the {ok,data,error} envelope; raise classified errors."""
-    if response.status_code == 401:
-        raise AgentlyAuthError(
-            "agently API returned 401; RT 已过期或被其他客户端轮换作废——重新执行 "
-            "`agently-cli auth login` 并将新 refresh_token 更新到该账号配置后即可恢复（无需其他操作）")
-    if response.status_code == 429:
-        retry_after = response.headers.get("Retry-After")
-        raise AgentlyError(
-            f"agently API rate limited (Retry-After={retry_after or '?'})")
-    try:
-        payload = response.json()
-    except ValueError as e:
-        raise AgentlyError(
-            f"agently API returned non-JSON HTTP {response.status_code}") from e
-    if not isinstance(payload, dict):
-        raise AgentlyError("agently API envelope is not an object")
-    if response.status_code >= 400 or payload.get("ok") is False:
-        err = payload.get("error") or {}
-        code = err.get("code") or response.status_code
-        message = err.get("message") or response.text[:200]
-        raise AgentlyError(f"agently API error code={code}: {message}")
-    data = payload.get("data")
-    if isinstance(data, dict):
-        return data
-    # Defensive: a {"data": [...]} list payload has not been observed live
-    # (messages listing returns data as a dict with data+pagination), but a
-    # bare array would still fit the sync caller's data.get("data") contract.
-    if isinstance(data, list):
-        return {"data": data}
-    # Send (and possibly other mutation) responses are bare objects like
-    # {"queued": true, "_hints": {...}} — no {ok,data} envelope. Verified live
-    # 2026-11-24: POST .../messages/send returns 200 with this shape.
-    if "data" not in payload and "ok" not in payload:
-        return payload
-    raise AgentlyError("agently API envelope has no data object")
 
 
 def _api_get(access_token: str, path: str, params: dict | None = None) -> dict:
@@ -191,38 +144,6 @@ def _resolve_alias_id(access_token: str, account: AccountConfig) -> str:
     if not alias_id:
         raise AgentlyError(f"agently account {account.id} alias has no alias_id")
     return alias_id
-
-
-def agently_uid_key(account: AccountConfig, folder: str, msg_id: str) -> str:
-    return f"{AGENTLY_UID_PREFIX}{account.id}:{folder}:{msg_id}"
-
-
-def agently_source_key(account: AccountConfig, msg_id: str) -> str:
-    # message_id is provider-stable and folder-independent (dir moves keep the
-    # id), so like graph the dedup key must NOT embed the folder.
-    return f"{AGENTLY_UID_PREFIX}{account.id}:{msg_id}"
-
-
-_DIR_FOLDER_MAP = {"inbox": "INBOX", "sent": "Sent", "trash": "Trash", "spam": "Spam"}
-_FOLDER_DIR_MAP = {v: k for k, v in _DIR_FOLDER_MAP.items()}
-
-
-def _folder_to_dir(folder: str) -> str:
-    return _FOLDER_DIR_MAP.get(folder.strip().title(), "inbox")
-
-
-def _dir_to_folder(dir_name: str) -> str:
-    return _DIR_FOLDER_MAP.get(str(dir_name or "").strip().lower(), "INBOX")
-
-
-def _parse_iso_ms(value) -> int | None:
-    if not value:
-        return None
-    try:
-        return int(datetime.fromisoformat(
-            str(value).replace("Z", "+00:00")).timestamp() * 1000)
-    except (TypeError, ValueError):
-        return None
 
 
 def _collect_pending_message_ids(
@@ -283,95 +204,15 @@ def _collect_pending_message_ids(
                 f"agently backlog exceeded scan cap {_MAX_AGENTLY_MESSAGE_SCAN} before seen anchor")
         cursor = str(next_cursor)
 
-    if first_sync:
-        initial_limit = getattr(account, "initial_sync_limit", 50)
-        if initial_limit > 0 and len(pending) > initial_limit:
-            older = pending[initial_limit:]
-            state.add_pop3_seen_many(
-                account.id, folder,
-                [agently_uid_key(account, folder, row["_mid"]) for row in older],
-            )
-            pending = pending[:initial_limit]
-            log.info(
-                "agently account=%s initial sync limit applied: syncing latest %d msgs, marking %d older seen",
-                account.id, len(pending), len(older),
-            )
-    elif len(pending) > BATCH_SIZE:
-        pending = pending[-BATCH_SIZE:]
-
-    pending.reverse()  # oldest -> newest for ingest
-    return pending
-
-
-def _build_mime_from_api(account: AccountConfig, folder: str, detail: dict, msg_id: str) -> bytes:
-    """Assemble a synthetic RFC 5322 message from the structured API payload.
-
-    normalize_message/uploader consume MIME; building a conformant message
-    reuses the entire downstream pipeline (bodies, attachments, headers_json)
-    instead of forking the normalize schema for one provider.
-    """
-    msg = EmailMessage()
-    sender = detail.get("from") or {}
-    msg["From"] = formataddr((str(sender.get("name") or ""), str(sender.get("email") or "")))
-    to_rows = detail.get("to") or []
-    if to_rows:
-        msg["To"] = ", ".join(
-            formataddr((str(row.get("name") or ""), str(row.get("email") or "")))
-            for row in to_rows if isinstance(row, dict) and row.get("email")
-        ) or account.username
-    else:
-        msg["To"] = account.username
-    subject = detail.get("subject")
-    if subject:
-        msg["Subject"] = str(subject)
-    rfc_id = detail.get("rfc_message_id")
-    if rfc_id:
-        msg["Message-ID"] = str(rfc_id)
-    received_ms = _parse_iso_ms(detail.get("created_at"))
-    if received_ms:
-        msg["Date"] = formatdate(received_ms / 1000, localtime=False)
-    else:
-        msg["Date"] = formatdate(localtime=False)
-    if msg.get("Message-ID") is None:
-        # Message-ID must exist even when the provider omits rfc_message_id;
-        # downstream threading/dedup consumers expect a RFC 5322 identity.
-        msg["Message-ID"] = make_msgid(domain="agent.qq.com")
-
-    body_format = str(detail.get("body_format") or "").upper()
-    body = str(detail.get("body") or "")
-    if body_format == _BODY_FORMAT_HTML:
-        msg.set_content(body, subtype="html")
-    elif body_format == _BODY_FORMAT_MARKDOWN:
-        # Store the raw markdown as plain text; validation-code extraction and
-        # search operate on text, and no consumer renders markdown today.
-        msg.set_content(body, subtype="plain")
-    else:
-        msg.set_content(body, subtype="plain")
-
-    attachments = detail.get("attachments")
-    if isinstance(attachments, list):
-        for index, row in enumerate(attachments):
-            if not isinstance(row, dict):
-                continue
-            content = row.get("content")
-            if not isinstance(content, str) or not content:
-                continue  # download_url-only oversized rows are skipped (out of sync scope)
-            try:
-                payload = base64.b64decode(content, validate=False)
-            except (ValueError, TypeError):
-                log.warning("agently attachment decode failed account=%s msg=%s att=%s",
-                            account.id, msg_id, row.get("attachment_id") or index)
-                continue
-            maintype, _, subtype = str(row.get("content_type") or "application/octet-stream").partition("/")
-            try:
-                msg.add_attachment(
-                    payload, maintype=maintype or "application", subtype=subtype or "octet-stream",
-                    filename=str(row.get("filename") or f"attachment-{index}"))
-            except Exception as e:
-                log.warning("agently attachment add failed account=%s msg=%s: %r",
-                            account.id, msg_id, e)
-
-    return msg.as_bytes()
+    return apply_first_sync_or_batch_limit(
+        pending,
+        first_sync=first_sync,
+        account=account,
+        folder=folder,
+        state=state,
+        key_fn=lambda row: agently_uid_key(account, folder, row["_mid"]),
+        provider_label="agently",
+    )
 
 
 def fetch_agently_messages(
@@ -388,6 +229,7 @@ def fetch_agently_messages(
 
     fetched: list[tuple[AgentlyMessageMeta, bytes]] = []
     oversize_ids: list[str] = []
+    total_bytes = 0
     for row in pending_rows:
         mid = row["_mid"]
         try:
@@ -406,6 +248,10 @@ def fetch_agently_messages(
                 account.id, mid, len(raw_bytes), MAX_SINGLE_BYTES)
             oversize_ids.append(agently_uid_key(account, folder, mid))
             continue
+
+        total_bytes += len(raw_bytes)
+        if total_bytes > BATCH_BYTES and fetched:
+            break
 
         dir_name = str((detail.get("dir") or {}).get("dir_name") or _folder_to_dir(folder))
         fetched.append((AgentlyMessageMeta(
@@ -478,13 +324,6 @@ def sync_agently(account: AccountConfig, config: Config, state: SyncState,
 # --- Outbound (REST send) ---------------------------------------------------
 
 
-def _send_headers(access_token: str) -> dict:
-    return {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-    }
-
-
 def send_agently(account: AccountConfig, payload: dict, config) -> str | None:
     """Send via POST /v1/aliases/{alias_id}/messages/send.
 
@@ -499,12 +338,17 @@ def send_agently(account: AccountConfig, payload: dict, config) -> str | None:
         OutboundUnsupported,
     )
 
+    # Defense-in-depth: Worker and execute_outbound reject these jobs already,
+    # but this adapter sends only body text/HTML and would otherwise drop files.
+    if payload.get("attachments") or payload.get("_attachment_blobs"):
+        raise OutboundUnsupported(
+            f"agently account {account.id} does not support outbound attachments")
     if not account.oauth or not account.oauth.get("refresh_token"):
         raise OutboundIdentityError(f"agently account {account.id} has no OAuth config")
     if not payload.get("to_addr"):
         raise OutboundIdentityError(f"agently account {account.id} send has no recipient")
 
-    with redemption_lock():
+    with redemption_lock(account.id):
         refresh_rt_from_config(config, account)
         access_token = agently_access_token(
             account.oauth,
@@ -539,6 +383,12 @@ def send_agently(account: AccountConfig, payload: dict, config) -> str | None:
     except AgentlyAuthError as error:
         raise OutboundUnsupported(f"agently send unauthorized: {error}") from error
     except AgentlyError as error:
+        status = getattr(error, "status_code", None)
+        if status in (401, 403):
+            raise OutboundUnsupported(f"agently send forbidden (HTTP {status}): {error}") from error
+        if status in (408, 429) or (isinstance(status, int) and status >= 500):
+            raise OutboundOutcomeUnknown(
+                f"agently send transient error HTTP {status}: {error}") from error
         raise OutboundSendError(f"agently send rejected for {account.id}: {error}") from error
     except requests.HTTPError as error:
         status = error.response.status_code if error.response is not None else 0
@@ -572,7 +422,7 @@ def reconcile_agently_sent(
     from .smtp_sender import ReconcileError
 
     subject = str(payload.get("subject") or "").strip().lower()
-    with redemption_lock():
+    with redemption_lock(account.id):
         refresh_rt_from_config(config, account)
         access_token = agently_access_token(
             account.oauth,

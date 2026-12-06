@@ -60,7 +60,7 @@ test("only ids whose job is still missing are reclaimed; a filled id is kept for
     await pruneTerminalJobs({ DB: db });
     const idempotency = db.calls.find(call => /FROM gmail_reroute_idempotency/.test(call.sql));
     assert.ok(idempotency, "the idempotency table must be pruned");
-    assert.match(idempotency.sql, /\(job_id IS NULL OR job_id = ''\)/);
+    assert.match(idempotency.sql, /WHERE job_id = ''/);
     assert.ok(
         !/job_id (?:IS NOT NULL|!= '')/.test(idempotency.sql),
         "a reservation that owns a job is what prevents a duplicate send and must survive",

@@ -72,14 +72,14 @@ export const getIntValue = (
     defaultValue: number = 0
 ): number => {
     if (typeof value === "number") {
-        return value;
+        return Number.isFinite(value) ? value : defaultValue;
     }
     if (typeof value === "string") {
-        try {
-            return parseInt(value);
-        } catch (e) {
-            console.error(`Failed to parse int value: ${value}`);
+        const parsed = parseInt(value, 10);
+        if (Number.isFinite(parsed)) {
+            return parsed;
         }
+        console.error(`Failed to parse int value: ${value}`);
     }
     return defaultValue;
 }

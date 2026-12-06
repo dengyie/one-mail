@@ -228,6 +228,16 @@ export const isShardMode = (env: { SHARD_MODE?: string | boolean | number }): bo
 
 const originals = new WeakMap<object, D1PreparedStatement>();
 const queryTexts = new WeakMap<object, string>();
+const originalDbs = new WeakMap<D1Database, D1Database>();
+
+/** Unwrap any wrapD1 proxy so per-database schema WeakMaps cache by underlying DB. */
+export const unwrapD1 = (db: D1Database): D1Database => {
+    let current = db;
+    while (originalDbs.has(current)) {
+        current = originalDbs.get(current)!;
+    }
+    return current;
+};
 
 // The hourly gate is a *read* budget (D1_HOURLY_READ_BUDGET design, #187):
 // billing only fails closed on SELECT scans. Write statements must never be
@@ -235,7 +245,8 @@ const queryTexts = new WeakMap<object, string>();
 // Routing's INSERT hit an exhausted read window — and D1 has no read/write
 // API distinction, so we classify by the SQL's first token. Writes skip the
 // gate but keep full daily accounting (recordD1Quota is unchanged).
-const READ_BUDGET_SKIP_RE = /^\s*(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|PRAGMA|REPLACE|VACUUM|ATTACH|DETACH|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|REINDEX|ANALYZE|WITH)\b/i;
+// CTEs (`WITH ...`) are NOT exempt because they frequently wrap SELECT scans.
+const READ_BUDGET_SKIP_RE = /^\s*(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|PRAGMA|REPLACE|VACUUM|ATTACH|DETACH|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|REINDEX|ANALYZE)\b/i;
 export const isReadBudgetStatement = (query: string): boolean =>
     !READ_BUDGET_SKIP_RE.test(query);
 
@@ -305,23 +316,28 @@ const isReadBatchStatement = (statement: D1PreparedStatement): boolean => {
     return text === undefined || isReadBudgetStatement(text);
 };
 
-export const wrapD1 = (db: D1Database, env?: Bindings): D1Database => new Proxy(db, {
-    get(target, prop, receiver) {
-        if (prop === "prepare") {
-            return (query: string) => wrapStatement(target.prepare(query), env, query);
-        }
-        if (prop === "batch") {
-            return async <T = unknown>(statements: D1PreparedStatement[]) => {
-                if (env && statements.some(isReadBatchStatement)) await acquireHourlyReadAllowance(env);
-                const results = await target.batch<T>(statements.map(unwrapStatement));
-                for (const result of results) await recordD1Quota(resultDelta(result), env);
-                return results;
-            };
-        }
-        const value = Reflect.get(target, prop, receiver);
-        return typeof value === "function" ? value.bind(target) : value;
-    },
-});
+export const wrapD1 = (db: D1Database, env?: Bindings): D1Database => {
+    const raw = unwrapD1(db);
+    const wrapped = new Proxy(db, {
+        get(target, prop, receiver) {
+            if (prop === "prepare") {
+                return (query: string) => wrapStatement(target.prepare(query), env, query);
+            }
+            if (prop === "batch") {
+                return async <T = unknown>(statements: D1PreparedStatement[]) => {
+                    if (env && statements.some(isReadBatchStatement)) await acquireHourlyReadAllowance(env);
+                    const results = await target.batch<T>(statements.map(unwrapStatement));
+                    for (const result of results) await recordD1Quota(resultDelta(result), env);
+                    return results;
+                };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+        },
+    });
+    originalDbs.set(wrapped, raw);
+    return wrapped;
+};
 
 export const attachD1Quota = (env: Bindings): Bindings => {
     if (!env.DB) return env;

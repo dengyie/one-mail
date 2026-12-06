@@ -88,14 +88,26 @@ export const recordHourlyUsage = async (env: Bindings | undefined, rowsRead: num
         }
     }
     if (!env) return;
-    // Release the unconsumed slop: negative reservation, clamped to what this
-    // isolate still holds above its real usage. This runs after positive
-    // charges too — that is the whole point (2026-11-19 incident): a query that
-    // used 150 of its 1,000 reservation must put 850 back, or every admission
-    // phantom-burns the chunk. A negative rowsRead (defensive: no caller
-    // produces one today) releases that amount directly.
     const held = bucket.reserved - bucket.used;
-    if (held <= 0) return;
+    if (held === 0) return;
+    if (clock.now() < hourlyCoordinatorDownUntil) return;
+    if (held < 0) {
+        if (bucket.exhausted) return;
+        const overage = Math.min(-held, rowsRead < 0 ? 0 : D1_ROWS_READ_HOURLY_LIMIT);
+        if (overage <= 0) return;
+        try {
+            const ack = await coordinatorReserve(env, bucket.hourKey, overage);
+            if (ack) {
+                bucket.reserved = checkedSum(bucket.reserved, ack.granted);
+                if (ack.remaining === 0) bucket.exhausted = true;
+            }
+        } catch (cause) {
+            if (!(cause instanceof QuotaTelemetryError)) throw cause;
+            hourlyCoordinatorDownUntil = clock.now() + 60_000;
+            flagQuotaIssue("COORDINATOR_UNAVAILABLE");
+        }
+        return;
+    }
     const slop = Math.min(held, rowsRead < 0 ? -rowsRead : D1_ROWS_READ_HOURLY_LIMIT);
     try {
         await coordinatorReserve(env, bucket.hourKey, -slop);
@@ -104,6 +116,7 @@ export const recordHourlyUsage = async (env: Bindings | undefined, rowsRead: num
         if (!(cause instanceof QuotaTelemetryError)) throw cause;
         // Release failures only cost future capacity, never correctness: the
         // local reservation still gates admissions. Surface and move on.
+        hourlyCoordinatorDownUntil = clock.now() + 60_000;
         flagQuotaIssue("COORDINATOR_UNAVAILABLE");
     }
 };

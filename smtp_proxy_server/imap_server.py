@@ -14,8 +14,8 @@ from imap_http_client import BackendClient
 from imap_mailbox import SimpleMailbox
 
 _logger = logging.getLogger(__name__)
-_logger.setLevel(logging.DEBUG)
-logging.basicConfig(level=logging.DEBUG)
+_logger.setLevel(logging.INFO)
+logging.basicConfig(level=logging.INFO)
 
 
 class SimpleIMAPServer(imap4.IMAP4Server):
@@ -27,26 +27,6 @@ class SimpleIMAPServer(imap4.IMAP4Server):
         imap4.IMAP4Server.__init__(
             self, chal=chal, contextFactory=context_factory
         )
-
-    def lineReceived(self, line):
-        _logger.debug("C: %s", line)
-        return imap4.IMAP4Server.lineReceived(self, line)
-
-    def sendLine(self, line):
-        _logger.debug("S: %s", line)
-        return imap4.IMAP4Server.sendLine(self, line)
-
-    def connectionMade(self):
-        """Wrap transport to log raw data sent to client."""
-        imap4.IMAP4Server.connectionMade(self)
-        real_write_seq = self.transport.writeSequence
-        def logging_write_seq(data):
-            joined = b''.join(data)
-            for line in joined.split(b'\r\n'):
-                if line:
-                    _logger.debug("S-RAW: %s", line[:300])
-            return real_write_seq(data)
-        self.transport.writeSequence = logging_write_seq
 
     @staticmethod
     def _fetch_implies_seen(query):
@@ -97,7 +77,7 @@ class SimpleIMAPServer(imap4.IMAP4Server):
             self.sendNegativeResponse(tag, b"No such mailbox")
             return
         if "\\noselect" in [s.lower() for s in mbox.getFlags()]:
-            self.sendNegativeResponse(tag, "Mailbox cannot be selected")
+            self.sendNegativeResponse(tag, b"Mailbox cannot be selected")
             return
 
         flags = [imap4.networkString(flag) for flag in mbox.getFlags()]
@@ -192,15 +172,36 @@ class CustomChecker:
 
         if self._is_jwt(password):
             _logger.info("Login via JWT token")
-            return defer.succeed(json.dumps({
-                "username": username,
-                "password": password,
-            }))
+            return threads.deferToThread(self._login_with_jwt, username, password)
 
         # Not a JWT — try address+password login via backend
         _logger.info("Login via address+password")
         d = threads.deferToThread(self._login_with_password, username, password)
         return d
+
+    @staticmethod
+    def _login_with_jwt(username: str, token: str) -> str:
+        """Verify JWT with the backend and derive authoritative mailbox identity."""
+        res = httpx.get(
+            f"{settings.proxy_url}/api/settings",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "x-custom-auth": settings.basic_password,
+            },
+            timeout=settings.imap_http_timeout,
+        )
+        if res.status_code != 200:
+            raise cred_error.UnauthorizedLogin(f"jwt verification failed: {res.status_code}")
+        data = res.json() if res.content else {}
+        verified_address = str((data or {}).get("address") or "").strip()
+        if not verified_address:
+            raise cred_error.UnauthorizedLogin("jwt verification returned no address")
+        if username and verified_address.lower() != username.strip().lower():
+            raise cred_error.UnauthorizedLogin("jwt address does not match username")
+        return json.dumps({
+            "username": verified_address,
+            "password": token,
+        })
 
     @staticmethod
     def _login_with_password(username: str, password: str) -> str:
@@ -215,10 +216,12 @@ class CustomChecker:
             timeout=settings.imap_http_timeout,
         )
         if res.status_code == 200:
-            jwt = res.json().get("jwt")
+            body = res.json()
+            jwt = body.get("jwt")
             if jwt:
+                resolved_addr = str(body.get("address") or username).strip()
                 return json.dumps({
-                    "username": username,
+                    "username": resolved_addr,
                     "password": jwt,
                 })
         raise cred_error.UnauthorizedLogin(f"address_login failed: {res.status_code}")

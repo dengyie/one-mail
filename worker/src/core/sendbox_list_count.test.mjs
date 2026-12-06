@@ -4,11 +4,13 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const commonSrc = readFileSync(
-    fileURLToPath(new URL("../common.ts", import.meta.url)), "utf8"
+    fileURLToPath(new URL("../core/list_query.ts", import.meta.url)), "utf8"
 );
-const sendMailSrc = readFileSync(
-    fileURLToPath(new URL("../mails_api/send_mail_api.ts", import.meta.url)), "utf8"
-);
+const sendMailSrc = [
+    readFileSync(fileURLToPath(new URL("../mails_api/send_mail_api.ts", import.meta.url)), "utf8"),
+    readFileSync(fileURLToPath(new URL("../core/sendbox_store.ts", import.meta.url)), "utf8"),
+    readFileSync(fileURLToPath(new URL("../core/domain_send_service.ts", import.meta.url)), "utf8"),
+].join("\n");
 const adminSendboxSrc = readFileSync(
     fileURLToPath(new URL("../admin_api/sendbox_api.ts", import.meta.url)), "utf8"
 );

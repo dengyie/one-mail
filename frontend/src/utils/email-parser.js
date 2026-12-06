@@ -29,6 +29,7 @@ export async function processItem(item) {
     revokeProcessedItemUrls(item);
     // Try to parse the email using mail-parser-wasm
     item.originalSource = item.source;
+    let postalParsed = null;
     try {
         const { parse_message } = await import('mail-parser-wasm');
         const parsedEmail = parse_message(item.raw);
@@ -43,13 +44,13 @@ export async function processItem(item) {
         }
         // wasm never exposes Message-ID. When the row also lacks the stored
         // header, parse with PostalMime only to fill the threading fields and
-        // keep the wasm body and attachments.
+        // Keep the wasm body and attachments when only threading fields came from PostalMime.
         if (!item.messageId && item.raw) {
             try {
-                const headersOnly = await PostalMime.parse(item.raw);
-                if (headersOnly.messageId) item.messageId = headersOnly.messageId;
-                if (headersOnly.inReplyTo) item.inReplyTo = headersOnly.inReplyTo;
-                if (headersOnly.references) item.references = headersOnly.references;
+                postalParsed = await PostalMime.parse(item.raw);
+                if (postalParsed.messageId) item.messageId = postalParsed.messageId;
+                if (postalParsed.inReplyTo) item.inReplyTo = postalParsed.inReplyTo;
+                if (postalParsed.references) item.references = postalParsed.references;
             } catch (headerError) {
                 console.log('Error reading Message-ID with PostalMime');
                 console.error(headerError);
@@ -82,10 +83,12 @@ export async function processItem(item) {
     revokeProcessedItemUrls(item);
     // Fallback to PostalMime
     try {
-        const parsedEmail = await PostalMime.parse(item.raw);
-        item.source = parsedEmail.from.address || item.source;
-        if (parsedEmail.from.address && parsedEmail.from.name) {
-            item.source = `${parsedEmail.from.name} <${parsedEmail.from.address}>`;
+        const parsedEmail = postalParsed || await PostalMime.parse(item.raw);
+        const fromAddr = parsedEmail.from?.address || '';
+        const fromName = parsedEmail.from?.name || '';
+        item.source = fromAddr || item.source;
+        if (fromAddr && fromName) {
+            item.source = `${fromName} <${fromAddr}>`;
         }
         item.subject = parsedEmail.subject || 'No Subject';
         item.messageId = parsedEmail.messageId || '';

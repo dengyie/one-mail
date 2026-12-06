@@ -49,7 +49,7 @@ app.use('/*', cors({
 	allowHeaders: [
 		'Content-Type', 'Authorization', 'x-user-token', 'x-user-access-token',
 			'x-custom-auth', 'x-admin-auth', 'x-lang', 'x-fingerprint', 'x-idempotency-key',
-			'x-one-mail-client',
+			'x-one-mail-client', 'x-one-mail-name', 'x-one-mail-mime-type',
 		],
 	allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
 	exposeHeaders: ['Content-Disposition'],
@@ -59,8 +59,12 @@ app.onError(handleApiError);
 // global middlewares
 app.use('/*', async (c, next) => {
 
-	// check if the request is for static files
-	if (c.env.ASSETS && !API_PATHS.some(path => c.req.path.startsWith(path))) {
+	// check if the request is for static files (never intercept /health_check)
+	if (
+		c.env.ASSETS
+		&& c.req.path !== "/health_check"
+		&& !API_PATHS.some(path => c.req.path.startsWith(path))
+	) {
 		const url = new URL(c.req.raw.url);
 		if (!url.pathname.includes('.')) {
 			url.pathname = ""
@@ -86,23 +90,27 @@ app.use('/*', async (c, next) => {
 	if (
 		c.req.path.startsWith("/api/new_address")
 		|| c.req.path.startsWith("/api/send_mail")
+		|| c.req.path.startsWith("/api/outbound_attachments")
 		|| c.req.path.startsWith("/external/api/send_mail")
-			|| c.req.path.startsWith("/user_api/register")
-			|| c.req.path.startsWith("/user_api/verify_code")
-			|| c.req.path.startsWith("/user_api/passkey/authenticate_")
-		) {
-			const reqIp = c.req.raw.headers.get("cf-connecting-ip")
-			const fingerprint = c.req.raw.headers.get("x-fingerprint")
-			const rateKey = reqIp || fingerprint
-			if (rateKey && c.env.RATE_LIMITER) {
-				const deviceKey = fingerprint ? `|${fingerprint.slice(0, 128)}` : ""
-				const { success } = await c.env.RATE_LIMITER.limit(
-					{ key: `${c.req.path}|${rateKey}${deviceKey}` }
-				)
-				if (!success) {
-					return c.text("Rate limit exceeded", 429)
-				}
+		|| c.req.path.startsWith("/user_api/register")
+		|| c.req.path.startsWith("/user_api/login")
+		|| c.req.path.startsWith("/user_api/verify_code")
+		|| c.req.path.startsWith("/user_api/passkey/authenticate_")
+		|| c.req.path.startsWith("/api/address_login")
+		|| c.req.path.startsWith("/open_api/site_login")
+	) {
+		const reqIp = c.req.raw.headers.get("cf-connecting-ip")
+		const fingerprint = c.req.raw.headers.get("x-fingerprint")
+		// Key strictly on client IP when present so rotating x-fingerprint cannot bypass IP limits.
+		const rateKey = reqIp ? `ip:${reqIp}` : (fingerprint ? `fp:${fingerprint.slice(0, 128)}` : "")
+		if (rateKey && c.env.RATE_LIMITER) {
+			const { success } = await c.env.RATE_LIMITER.limit(
+				{ key: `${c.req.path}|${rateKey}` }
+			)
+			if (!success) {
+				return c.text("Rate limit exceeded", 429)
 			}
+		}
 
 		// Check access control (blacklist and daily limit)
 		const accessControlResponse = await checkAccessControl(c);
@@ -203,6 +211,12 @@ app.use('/api/*', async (c, next) => {
 	if (c.req.path.startsWith("/api/send_mail/external")) {
 		// 外部账号发信以「登录用户」而非「域名地址」为鉴权主体：x-user-token
 		// 已由 checkUserPayload 写入 userPayload，跳过地址 JWT。
+		await checkUserPayload(c);
+		await next();
+		return;
+	}
+	if (c.req.path.startsWith("/api/outbound_attachments")) {
+		// 待发附件与外部账号发信同属一个用户通道，复用同一层 x-user-token。
 		await checkUserPayload(c);
 		await next();
 		return;
@@ -431,6 +445,23 @@ app.get('/health_check', health_check)
 app.all('/*', async c => c.text("Not Found", 404))
 
 
+const shardOnlyApp = new Hono<HonoCustomType>();
+shardOnlyApp.use('/*', cors({
+	origin: (origin, c) => resolveCorsOrigin(origin, c.env.FRONTEND_URL),
+	allowHeaders: [
+		'Content-Type', 'Authorization', 'x-user-token', 'x-user-access-token',
+		'x-custom-auth', 'x-admin-auth', 'x-lang', 'x-fingerprint', 'x-idempotency-key',
+		'x-one-mail-client', 'x-one-mail-name', 'x-one-mail-mime-type',
+	],
+	allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+	exposeHeaders: ['Content-Disposition'],
+}));
+shardOnlyApp.onError(handleApiError);
+shardOnlyApp.route('/', shardApi);
+shardOnlyApp.get('/', health_check);
+shardOnlyApp.get('/health_check', health_check);
+shardOnlyApp.all('/*', (c) => c.text("Not Found", 404));
+
 const withQuotaEnv = (env: Bindings): Bindings => attachD1Quota(env);
 
 const scheduleQuotaFlush = (env: Bindings, ctx: ExecutionContext): void => {
@@ -455,22 +486,7 @@ export default {
 		const instrumented = withQuotaEnv(env);
 		try {
 			if (isShardMode(instrumented)) {
-				const shardOnly = new Hono<HonoCustomType>();
-				shardOnly.use('/*', cors({
-					origin: (origin, c) => resolveCorsOrigin(origin, c.env.FRONTEND_URL),
-					allowHeaders: [
-						'Content-Type', 'Authorization', 'x-user-token', 'x-user-access-token',
-						'x-custom-auth', 'x-admin-auth', 'x-lang', 'x-fingerprint', 'x-idempotency-key',
-						'x-one-mail-client',
-					],
-					allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-					exposeHeaders: ['Content-Disposition'],
-				}));
-				shardOnly.route('/', shardApi);
-				shardOnly.get('/', health_check);
-				shardOnly.get('/health_check', health_check);
-				shardOnly.all('/*', (c) => c.text("Not Found", 404));
-				return await shardOnly.fetch(request, instrumented, ctx);
+				return await shardOnlyApp.fetch(request, instrumented, ctx);
 			}
 			return await app.fetch(request, instrumented, ctx);
 		} finally {

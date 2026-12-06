@@ -89,12 +89,22 @@ for (const table of ["settings", "raw_mails", "address", "users", "emails", "use
 
 for (const version of [null, "", "v0.0.2", CONSTANTS.DB_VERSION]) {
     test(`version record ${JSON.stringify(version)} has an unambiguous status`, async t => {
-        const { c, sqlite } = fixture(t, settingsSchema);
+        const { c, sqlite } = fixture(t, settingsSchema + `CREATE TABLE outbound_attachments (
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, storage_key TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL, mime_type TEXT NOT NULL, size INTEGER NOT NULL,
+            created_at INTEGER NOT NULL, job_id TEXT, consumed_at INTEGER
+        );`);
         sqlite.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run(CONSTANTS.DB_VERSION_KEY, version);
         assert.deepEqual(await (await api.getVersion(c)).json(),
             expected(false, version !== CONSTANTS.DB_VERSION, version || null));
     });
 }
+
+test("a current-version database without outbound_attachments still needs migration", async t => {
+    const { c, sqlite } = fixture(t, settingsSchema);
+    sqlite.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run(CONSTANTS.DB_VERSION_KEY, CONSTANTS.DB_VERSION);
+    assert.deepEqual(await (await api.getVersion(c)).json(), expected(false, true, CONSTANTS.DB_VERSION));
+});
 
 for (const stage of ["schema", "version"]) {
     test(`status propagates ${stage} read errors with their cause`, async t => {
@@ -140,6 +150,17 @@ for (const method of ["initialize", "migrate"]) {
         assert.equal(sqlite.prepare("SELECT name FROM address WHERE id = 1").get().name, "retained@example.com");
         const columns = new Set(sqlite.prepare("PRAGMA table_info(address)").all().map(row => row.name));
         assert.ok(columns.has("source_meta") && columns.has("password"));
+    });
+}
+
+for (const method of ["initialize", "migrate"]) {
+    test(`${method} creates the outbound_attachments draft table and its sweep index`, async t => {
+        const { c, sqlite } = fixture(t, legacySchema);
+        await api[method](c);
+        const tables = new Set(sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name));
+        assert.ok(tables.has("outbound_attachments"), "external-send drafts must exist on both fresh and repaired databases");
+        const indexes = new Set(sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map(row => row.name));
+        assert.ok(indexes.has("idx_outbound_attachments_created"), "the orphan sweep ranges over created_at");
     });
 }
 
@@ -208,8 +229,8 @@ for (const complete of [false, true]) {
 }
 
 const legacyUsageIndexes = [
-    'idx_emails_order_received', 'idx_emails_read_received', 'idx_emails_star_received',
-    'idx_emails_to_order_received', 'idx_emails_to_read_received', 'idx_emails_to_star_received',
+    'idx_emails_read_received', 'idx_emails_star_received',
+    'idx_emails_to_read_received', 'idx_emails_to_star_received',
 ];
 
 for (const method of ['initialize', 'migrate']) {
@@ -266,7 +287,7 @@ for (const method of ['initialize', 'migrate']) {
     test(`${method} performs no DDL when the bounded index preflight read fails`, async t => {
         const { c, sqlite, db, calls } = fixture(t);
         await api.initialize(c);
-        sqlite.exec('DROP INDEX idx_emails_order_received');
+        sqlite.exec('DROP INDEX idx_emails_read_received');
         calls.length = 0;
         const cause = new Error('D1 read failed during index preflight');
         db.before = sql => { if (/SELECT COUNT\(\*\) AS count/.test(sql)) throw cause; };

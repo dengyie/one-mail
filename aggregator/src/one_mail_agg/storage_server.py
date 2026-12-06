@@ -8,6 +8,7 @@ import hmac
 import os
 import re
 import shutil
+import signal
 import stat
 import tempfile
 import threading
@@ -245,6 +246,21 @@ class StorageHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+def _cleanup_orphan_uploads(root: Path) -> int:
+    unified_dir = root / "unified"
+    if not unified_dir.is_dir():
+        return 0
+    removed = 0
+    for entry in unified_dir.iterdir():
+        if entry.name.startswith(".upload-") and entry.is_file():
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
@@ -258,6 +274,7 @@ def main() -> None:
     root = Path(args.root).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(root, 0o700)
+    _cleanup_orphan_uploads(root)
     token = Path(args.token_file).read_bytes().strip()
     if len(token) < 32 or any(byte < 0x21 or byte > 0x7E for byte in token):
         raise SystemExit("attachment storage token must be at least 32 printable ASCII bytes")
@@ -265,6 +282,17 @@ def main() -> None:
     server.storage_root = root  # type: ignore[attr-defined]
     server.storage_token = token  # type: ignore[attr-defined]
     server.min_free_bytes = args.min_free_bytes
+
+    def _request_shutdown(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, _request_shutdown)
+            except ValueError:
+                pass
+
     try:
         server.serve_forever(poll_interval=0.5)
     finally:

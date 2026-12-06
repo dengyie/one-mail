@@ -16,6 +16,7 @@
  * reclaimed once it is past the same window.
  */
 
+import { isShardMode } from "../core/d1_quota.ts";
 import { ensureGmailRerouteIdempotencyTable } from "../core/gmail_reroute_idempotency.ts";
 
 const DEFAULT_TERMINAL_RETENTION_DAYS = 30;
@@ -58,6 +59,14 @@ export async function pruneTerminalJobs(
           )`,
     ).bind(cutoff, limit).run();
 
+    if (isShardMode(env)) {
+        return {
+            mutation: deletedRows(mutation),
+            outbound: 0,
+            idempotency: 0,
+        };
+    }
+
     const outbound = await env.DB.prepare(
         `DELETE FROM outbound_mail_jobs
           WHERE rowid IN (
@@ -73,7 +82,7 @@ export async function pruneTerminalJobs(
         `DELETE FROM gmail_reroute_idempotency
           WHERE rowid IN (
               SELECT rowid FROM gmail_reroute_idempotency
-               WHERE (job_id IS NULL OR job_id = '')
+               WHERE job_id = ''
                  AND created_at < ?
                LIMIT ?
           )`,

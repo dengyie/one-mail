@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch } from "vue";
+import { ref, watch, onBeforeUnmount } from "vue";
 import { useScopedI18n } from '@/i18n/app'
 import { useGlobalState } from '../store'
 import { getTurnstileLocale } from '../i18n/locale-registry'
@@ -14,6 +14,15 @@ const containerId = `cf-turnstile-${Math.random().toString(36).slice(2, 9)}`
 const cfTurnstileId = ref("")
 const turnstileLoading = ref(false)
 let turnstileRenderQueue = Promise.resolve()
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+    isUnmounted = true;
+    if (cfTurnstileId.value) {
+        window.turnstile?.remove?.(cfTurnstileId.value);
+        cfTurnstileId.value = "";
+    }
+})
 
 const refresh = () => rerenderTurnstile()
 defineExpose({ refresh })
@@ -28,19 +37,20 @@ const rerenderTurnstile = () => {
 }
 
 const checkCfTurnstile = async (remove) => {
-    if (!openSettings.value.cfTurnstileSiteKey) return;
+    if (isUnmounted || !openSettings.value.cfTurnstileSiteKey) return;
     turnstileLoading.value = true;
     try {
         let container = document.getElementById(containerId);
         let count = 100;
-        while (!container && count-- > 0) {
+        while (!isUnmounted && !container && count-- > 0) {
             container = document.getElementById(containerId);
             await new Promise(r => setTimeout(r, 10));
         }
         count = 100;
-        while (!window.turnstile && count-- > 0) {
+        while (!isUnmounted && !window.turnstile && count-- > 0) {
             await new Promise(r => setTimeout(r, 10));
         }
+        if (isUnmounted || !container || !window.turnstile) return;
         if (remove && cfTurnstileId.value) {
             window.turnstile.remove(cfTurnstileId.value);
         }

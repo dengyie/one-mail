@@ -159,6 +159,7 @@ jobs:
           LH_SSH_USER: ${{ secrets.LH_SSH_USER }}
           LH_SSH_KNOWN_HOSTS: ${{ secrets.LH_SSH_KNOWN_HOSTS }}
         run: |
+          set -euo pipefail
           if [ -z "$LH_SSH_KEY" ] || [ -z "$LH_SSH_HOST" ]; then
             echo "::error::Missing LH_SSH_KEY or LH_SSH_HOST; refusing to report a successful deploy."
             exit 1
@@ -175,7 +176,7 @@ jobs:
           # No runtime ssh-keyscan: a server presenting any other key fails closed.
           # The secret may be a bare key ("ssh-ed25519 AAAA...") or full
           # known_hosts line(s); take the key type + body from its last line.
-          KEY_LINE=$(printf '%s\n' "$LH_SSH_KNOWN_HOSTS" | awk 'NF>=2 {line=$(NF-1)" "$NF} END{print line}')
+          KEY_LINE=$(printf '%s\n' "$LH_SSH_KNOWN_HOSTS" | awk '/^[[:space:]]*($|#)/{next} $1 ~ /^(ssh-|ecdsa-)/ && NF>=2 {line=$1" "$2} $2 ~ /^(ssh-|ecdsa-)/ && NF>=3 {line=$2" "$3} END{print line}')
           if [ -z "$KEY_LINE" ]; then
             echo "::error::LH_SSH_KNOWN_HOSTS contains no SSH public key; refusing to deploy."
             exit 1
@@ -198,6 +199,7 @@ jobs:
           LH_SSH_PORT: ${{ secrets.LH_SSH_PORT }}
           LH_SSH_USER: ${{ secrets.LH_SSH_USER }}
         run: |
+          set -euo pipefail
           PORT="${LH_SSH_PORT:-22}"
           USER="${LH_SSH_USER:-root}"
           SSH_OPTS=(-p "$PORT" -o StrictHostKeyChecking=yes)
@@ -217,13 +219,17 @@ jobs:
                 printf '%s\n' "$out" >&2
                 return 1
               fi
-              echo "SSH attempt $attempt hit a reset handshake; retrying in $((attempt * 5))s"
+              echo "SSH attempt $attempt hit a reset handshake; retrying in $((attempt * 5))s" >&2
               sleep $((attempt * 5))
             done
             printf '%s\n' "$out" >&2
             return 1
           }
           REMOTE_STAGE=$(remote_ssh 'mktemp -d /tmp/one-mail-deploy.XXXXXXXXXX')
+          if [[ ! "$REMOTE_STAGE" =~ ^/tmp/one-mail-deploy\.[A-Za-z0-9]+$ ]]; then
+            echo "::error::Invalid remote stage path: $REMOTE_STAGE" >&2
+            exit 1
+          fi
           cleanup_remote_stage() {
             if [ -n "${REMOTE_STAGE:-}" ]; then
               # shellcheck disable=SC2029 # Intentional: expand the mktemp path on the runner, pass it as a literal to the pinned host.
@@ -257,6 +263,7 @@ jobs:
             fi
             if [ "$CONF_PROMOTED" = 1 ] && [ -f "$CONF_BACKUP" ]; then
               pxed_restore_local_config "$CONF_BACKUP" "$CONF_LOCAL" 0644
+              rm -f "$CONF_BACKUP"
             fi
           }
           trap 'status=$?; if [ "$status" -ne 0 ]; then restore_previous; fi; rm -rf "$REMOTE_STAGE"; exit "$status"' EXIT
@@ -283,6 +290,7 @@ jobs:
 
       - name: Health Check
         run: |
+          set -euo pipefail
           for i in 1 2 3 4 5; do
             code=$(curl -sS -o /dev/null -w "%{http_code}" https://inbox.mangoqwq.com/ || true)
             if [ "$code" = "200" ]; then

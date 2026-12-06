@@ -1,8 +1,9 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import Home from '../views/Home.vue'
-import Index from '../views/Index.vue'
-import User from '../views/User.vue'
-import UserOauth2Callback from '../views/user/UserOauth2Callback.vue'
+const loadIndexView = () => import('../views/Index.vue')
+const loadUserView = () => import('../views/User.vue')
+const loadUserOauth2CallbackView = () => import('../views/user/UserOauth2Callback.vue')
+const loadAdminView = () => import('../views/Admin.vue')
 import i18n from '../i18n'
 import { useGlobalState } from '../store'
 import {
@@ -33,12 +34,12 @@ const router = createRouter({
         {
             path: '/temp-mail',
             alias: '/temp-mail/',
-            component: Index
+            component: loadIndexView
         },
         {
             path: `/:lang(${LOCALE_PATH_PATTERN})/temp-mail`,
             alias: `/:lang(${LOCALE_PATH_PATTERN})/temp-mail/`,
-            component: Index
+            component: loadIndexView
         },
         {
             path: '/mailbox',
@@ -87,7 +88,7 @@ const router = createRouter({
         {
             path: '/user',
             alias: '/:lang/user',
-            component: User
+            component: loadUserView
         },
         {
             // meta.requiresSession = 该页面的唯一鉴权主体是用户会话（x-user-token），
@@ -128,78 +129,78 @@ const router = createRouter({
         {
             path: '/user/oauth2/callback',
             alias: '/:lang/user/oauth2/callback',
-            component: UserOauth2Callback
+            component: loadUserOauth2CallbackView
         },
         // 管理员子功能直达路由
         {
             path: '/admin',
             alias: '/:lang/admin',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/accounts',
             alias: '/:lang/admin/accounts',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/attachments',
             alias: '/:lang/admin/attachments',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/users',
             alias: '/:lang/admin/users',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/statistics',
             alias: '/:lang/admin/statistics',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/ai-extract',
             alias: '/:lang/admin/ai-extract',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/webhook',
             alias: '/:lang/admin/webhook',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/database',
             alias: '/:lang/admin/database',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
-	        {
-	            path: '/admin/settings',
-	            alias: '/:lang/admin/settings',
-	            component: () => import('../views/Admin.vue')
-	        },
-	        {
-	            path: '/admin/sender-access',
-	            alias: '/:lang/admin/sender-access',
-	            component: () => import('../views/Admin.vue')
-	        },
+        {
+            path: '/admin/settings',
+            alias: '/:lang/admin/settings',
+            component: loadAdminView
+        },
+        {
+            path: '/admin/sender-access',
+            alias: '/:lang/admin/sender-access',
+            component: loadAdminView
+        },
         {
             path: '/admin/sendmail',
             alias: '/:lang/admin/sendmail',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/sendbox',
             alias: '/:lang/admin/sendbox',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/send-unknown',
             alias: '/:lang/admin/send-unknown',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/admin/health',
             alias: '/:lang/admin/health',
-            component: () => import('../views/Admin.vue')
+            component: loadAdminView
         },
         {
             path: '/telegram_mail',

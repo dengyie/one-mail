@@ -1,5 +1,7 @@
+import { isShardMode } from "../core/d1_quota.ts";
 import { ATTACHMENT_GC_GRACE_MS, ATTACHMENT_GC_LEASE_MS, safeAttachmentKey } from "./attachments.ts";
-import { deleteAttachmentObject } from "./storage_client.ts";
+import { cleanupOrphanOutboundAttachments } from "./outbound_attachments.ts";
+import { AttachmentStorageError, deleteAttachmentObject } from "./storage_client.ts";
 
 export function cutoffMs(days: number, nowMs: number): number {
     return nowMs - days * 24 * 60 * 60 * 1000;
@@ -9,7 +11,8 @@ const RETENTION_DAYS = 90;
 const BODY_RETENTION_DAYS = 30;
 const DEFAULT_BATCH_LIMIT = 1000;
 const DEFAULT_MAX_BATCHES = 5;
-const ATTACHMENT_GC_BATCH_LIMIT = 100;
+const ATTACHMENT_GC_BATCH_LIMIT = 20;
+const MAX_ATTACHMENT_GC_ATTEMPTS = 20;
 
 type AttachmentGcRow = {
     storage_key: string;
@@ -47,6 +50,10 @@ function attachmentKeys(attachmentsJson: string | null | undefined): string[] {
  */
 const ATTACHMENT_REF_CHUNK = 50;
 
+/** Only a genuinely absent table may be treated as "no outbound uploads here". */
+const isMissingOutboundTable = (error: unknown): boolean =>
+    /no such table:\s*(?:[A-Za-z0-9_]+\.)?outbound_attachments\b/i.test(String(error));
+
 async function findReferencedAttachmentKeys(
     env: Bindings,
     keys: string[],
@@ -56,6 +63,24 @@ async function findReferencedAttachmentKeys(
     for (let offset = 0; offset < keys.length; offset += ATTACHMENT_REF_CHUNK) {
         const chunk = keys.slice(offset, offset + ATTACHMENT_REF_CHUNK);
         const placeholders = chunk.map(() => "?").join(", ");
+        // A pending external-send upload is referenced by its outbound_attachments
+        // row, not by any emails row. Check it first so pending drafts do not
+        // trigger an unnecessary emails json_each scan when all keys match here.
+        try {
+            const pending = await env.DB.prepare(
+                `SELECT DISTINCT storage_key FROM outbound_attachments
+                  WHERE consumed_at IS NULL AND storage_key IN (${placeholders})`,
+            ).bind(...chunk).all<{ storage_key: string }>();
+            for (const row of pending.results ?? []) {
+                if (typeof row?.storage_key === "string") referenced.add(row.storage_key);
+            }
+        } catch (error) {
+            if (!isMissingOutboundTable(error)) throw error;
+            console.error("outbound attachment reference scan skipped (table absent)", error);
+        }
+        const unmatched = chunk.filter((key) => !referenced.has(key));
+        if (unmatched.length === 0) continue;
+        const emailPlaceholders = unmatched.map(() => "?").join(", ");
         const { results } = await env.DB.prepare(
             `SELECT DISTINCT json_extract(json_each.value, '$.storage_key') AS storage_key
              FROM emails, json_each(
@@ -63,8 +88,11 @@ async function findReferencedAttachmentKeys(
                           AND json_type(emails.attachments_json) = 'array'
                      THEN emails.attachments_json ELSE '[]' END
              )
-             WHERE json_extract(json_each.value, '$.storage_key') IN (${placeholders})`,
-        ).bind(...chunk).all<{ storage_key: string }>();
+             WHERE (emails.has_attachments = 1 OR emails.has_attachments IS NULL)
+               AND emails.attachments_json IS NOT NULL
+               AND emails.attachments_json != '[]'
+               AND json_extract(json_each.value, '$.storage_key') IN (${emailPlaceholders})`,
+        ).bind(...unmatched).all<{ storage_key: string }>();
         for (const row of results ?? []) {
             if (typeof row?.storage_key === "string") referenced.add(row.storage_key);
         }
@@ -82,17 +110,27 @@ async function drainAttachmentGc(env: Bindings): Promise<void> {
 
     const { results } = await env.DB.prepare(
         `SELECT storage_key, updated_at FROM attachment_gc
-         WHERE updated_at <= ?
-         ORDER BY created_at ASC
+         WHERE updated_at <= ? AND attempts < ?
+         ORDER BY updated_at ASC
          LIMIT ?`,
-    ).bind(Date.now() - ATTACHMENT_GC_GRACE_MS, ATTACHMENT_GC_BATCH_LIMIT).all<AttachmentGcRow>();
+    ).bind(Date.now() - ATTACHMENT_GC_GRACE_MS, MAX_ATTACHMENT_GC_ATTEMPTS, ATTACHMENT_GC_BATCH_LIMIT).all<AttachmentGcRow>();
     const rows = results ?? [];
     if (rows.length === 0) return;
 
     const keys = rows
         .map((row) => row?.storage_key)
         .filter((key): key is string => typeof key === "string" && key.length > 0);
-    const referenced = await findReferencedAttachmentKeys(env, keys);
+    let referenced: Set<string>;
+    try {
+        referenced = await findReferencedAttachmentKeys(env, keys);
+    } catch (error) {
+        // Fail closed. Without a trustworthy reference set, "not referenced"
+        // cannot be distinguished from "could not check", and both branches below
+        // are destructive (delete the object, or drop the GC row that owns the
+        // cleanup). Skip this round entirely; every row keeps its grace window.
+        console.error("attachment reference scan unavailable; skipping this GC round", error);
+        return;
+    }
 
     for (const row of rows) {
         const key = row?.storage_key;
@@ -115,13 +153,17 @@ async function drainAttachmentGc(env: Bindings): Promise<void> {
         try {
             await deleteAttachmentObject(env, key);
         } catch (error) {
-            await env.DB.prepare(
-                `UPDATE attachment_gc
-                    SET attempts = attempts + 1, last_error = ?, updated_at = ?
-                  WHERE storage_key = ? AND last_error = 'gc_in_progress' AND updated_at = ?`,
-            ).bind(String(error).slice(0, 500), Date.now(), key, leaseAt).run();
-            console.error("attachment storage cleanup failed; retaining GC row", error);
-            continue;
+            if (error instanceof AttachmentStorageError && error.status === 404) {
+                console.log("attachment object already absent; retiring GC row", key);
+            } else {
+                await env.DB.prepare(
+                    `UPDATE attachment_gc
+                        SET attempts = attempts + 1, last_error = ?, updated_at = ?
+                      WHERE storage_key = ? AND last_error = 'gc_in_progress' AND updated_at = ?`,
+                ).bind(String(error).slice(0, 500), Date.now(), key, leaseAt).run();
+                console.error("attachment storage cleanup failed; retaining GC row", error);
+                continue;
+            }
         }
         await env.DB.prepare(
             `DELETE FROM attachment_gc WHERE storage_key = ?
@@ -176,6 +218,19 @@ export async function cleanupReadEmails(
     // emails. Otherwise a queue created during a storage outage would remain stuck
     // forever once retention reaches an empty/fully retained mailbox.
     await drainAttachmentGc(env);
+    // Unbound uploads older than 48h are abandoned drafts. Bounded and
+    // non-fatal: a failure here must not abort mail retention. Outbound drafts
+    // live only on the primary DB, not on thin shards.
+    if (!isShardMode(env)) {
+        try {
+            const orphans = await cleanupOrphanOutboundAttachments(env);
+            if (orphans.scanned > 0) {
+                console.log("one-mail orphan outbound attachment cleanup:", JSON.stringify(orphans));
+            }
+        } catch (error) {
+            console.error("one-mail orphan outbound attachment cleanup failed", error);
+        }
+    }
     let deleted = 0;
     let total = 0;
     let batches = 0;
@@ -220,11 +275,10 @@ export async function cleanupReadEmails(
         deleted = resultChanges(batchResults[batchResults.length - 1] as D1Result<unknown>);
         total += deleted;
         batches += 1;
-
-        // A failed object delete leaves the attachment_gc row for the next
-        // scheduled run; the email deletion above remains durable.
-        await drainAttachmentGc(env);
     } while (deleted >= safeBatchLimit);
+    if (total > 0) {
+        await drainAttachmentGc(env);
+    }
     return {
         deleted: total,
         limited: batches >= safeMaxBatches && deleted >= safeBatchLimit,

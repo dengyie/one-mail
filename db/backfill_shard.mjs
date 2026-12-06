@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-export const EMAIL_COLUMNS = 'id source account_id from_addr to_addr subject text_body html_body received_at internal_date headers_json is_read is_starred flags_json attachments_json raw_ref imap_uid updated_at provider source_folder source_folder_id provider_message_id provider_thread_id message_id_header in_reply_to references_json has_attachments source_key sync_version'.split(' ');
+export const EMAIL_COLUMNS = 'id source account_id from_addr to_addr subject text_body html_body received_at internal_date headers_json is_read is_starred flags_json attachments_json raw_ref imap_uid updated_at provider source_folder source_folder_id provider_message_id provider_thread_id message_id_header in_reply_to references_json has_attachments source_key sync_version recipient_addrs_json delivered_to alias_addr'.split(' ');
 export const FOLDER_COLUMNS = 'mail_account_id provider provider_folder_id canonical_name display_name folder_type uidvalidity last_cursor last_sync_at last_error created_at updated_at'.split(' ');
 const FOLDER_DIGEST_COLUMNS = FOLDER_COLUMNS.filter(k => !['last_sync_at', 'created_at', 'updated_at'].includes(k));
 const API = 'https://api.cloudflare.com/client/v4';

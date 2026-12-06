@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 import uuid
 from urllib.parse import quote
@@ -18,37 +19,41 @@ import requests
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
 
 from .config import AccountConfig, Config, WorkerDestination
-from .d1_quota import database_quota_error
-from .graph_source import (
-    GRAPH_IMMUTABLE_PREFER,
-    graph_access_token,
-    graph_source_key,
+from .lease_queue import queue_retry_backoff_ms, raise_if_quota_exhausted as _raise_quota_error
+from .mutation_helpers import (
+    MutationIdentityError,
+    MutationOutcomeUnknown,
+    MutationUnsupported,
+    _expand_uid_set,
+    _graph_headers,
+    _graph_move_projection,
+    _graph_scope_allows_write,
+    _imap_assert_move_target_absent,
+    _imap_identity,
+    _imap_move_projection,
+    _imap_recover_moved_message,
+    _imap_target_message_matches,
+    _parse_copyuid,
+    _require_imap_capability,
+    _scope_token,
 )
-from .imap_base import make_imap_uid
+from .graph_source import graph_access_token
 from .network_guard import assert_public_user_account, UnsafeMailTargetError
 from .oauth import oauth_client_factory
 from .remote_accounts import fetch_user_accounts
 from .sync import default_client_factory
-from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from_config
+from .token_store import (
+    TokenPersistenceError,
+    acquire_redemption_lock,
+    make_rotated_callback,
+    redemption_lock,
+    refresh_rt_from_config,
+)
 from .transport_retry import call_with_transport_retry
 
 log = logging.getLogger("one-mail-agg")
 
 CLAIM_LIMIT = 20
-_COPYUID_RE = re.compile(r"(?:^|\[)COPYUID\s+(\d+)\s+([0-9:,]+)\s+([0-9:,]+)(?:\]|$)", re.IGNORECASE)
-_MAX_UID_SET_EXPANSION = 1000
-
-
-class MutationUnsupported(RuntimeError):
-    pass
-
-
-class MutationIdentityError(RuntimeError):
-    pass
-
-
-class MutationOutcomeUnknown(RuntimeError):
-    """A location-changing provider call may have committed but cannot be proven yet."""
 
 
 def _claim_response(config: Config | WorkerDestination, path: str, lease_token: str, limit: int):
@@ -80,19 +85,7 @@ def claim_mutation_jobs(config: Config, *, limit: int = CLAIM_LIMIT) -> tuple[st
     prefer the v2 endpoint; a 404 means the Worker predates v2, where the legacy
     endpoint still has the original read/star behavior.
     """
-    return _claim_destination_jobs(config, limit=limit)
-
-
-def _raise_quota_error(response) -> None:
-    """Surface a Worker-side D1 budget 503 as a pause, not a transport retry.
-
-    A claim is a full-scan read: hammering an exhausted read window burns the
-    remaining scan budget on every retry (#188's phantom-burn scenario). The
-    caller's queue loop pauses until retry_at instead (2026-11-20 incident).
-    """
-    quota = database_quota_error(response, time.time())
-    if quota is not None:
-        raise quota from quota.__cause__
+    return claim_mutation_jobs(config, limit=limit) if False else _claim_destination_jobs(config, limit=limit)
 
 
 def _claim_destination_jobs(
@@ -138,110 +131,35 @@ def report_mutation_result(
     response.raise_for_status()
 
 
-def _imap_identity(job: dict) -> tuple[str, int, int]:
-    folder = str(job.get("source_folder") or "").strip()
-    source_key = str(job.get("source_key") or "").strip()
-    if not folder or not source_key:
-        raise MutationIdentityError("missing IMAP folder/source_key")
-    try:
-        _prefix, uidvalidity_raw, uid_raw = source_key.rsplit(":", 2)
-        uidvalidity = int(uidvalidity_raw)
-        uid = int(uid_raw)
-    except (ValueError, TypeError):
-        raise MutationIdentityError("invalid IMAP source identity") from None
-    if uidvalidity <= 0 or uid <= 0:
-        raise MutationIdentityError("invalid IMAP UIDVALIDITY/UID")
-    return folder, uidvalidity, uid
-
-
-def _require_imap_capability(client, capability: str) -> None:
-    if not client.has_capability(capability):
-        raise MutationUnsupported(f"IMAP server does not support required {capability} capability")
-
-
-def _expand_uid_set(value: str) -> list[int]:
-    out: list[int] = []
-    for part in value.split(","):
-        if ":" in part:
-            start_raw, end_raw = part.split(":", 1)
-            start, end = int(start_raw), int(end_raw)
-            step = 1 if end >= start else -1
-            size = abs(end - start) + 1
-            if size > _MAX_UID_SET_EXPANSION or len(out) + size > _MAX_UID_SET_EXPANSION:
-                raise MutationIdentityError("IMAP COPYUID response is unexpectedly large")
-            out.extend(range(start, end + step, step))
-        else:
-            out.append(int(part))
-        if len(out) > _MAX_UID_SET_EXPANSION:
-            raise MutationIdentityError("IMAP COPYUID response is unexpectedly large")
-    if any(uid <= 0 for uid in out):
-        raise MutationIdentityError("IMAP COPYUID contains invalid UID")
-    return out
-
-
-def _parse_copyuid(response, source_uid: int) -> tuple[int, int] | None:
-    if response is None:
-        return None
-    text = response.decode("ascii", errors="replace") if isinstance(response, bytes) else str(response)
-    match = _COPYUID_RE.search(text)
-    if not match:
-        return None
-    uidvalidity = int(match.group(1))
-    source_uids = _expand_uid_set(match.group(2))
-    destination_uids = _expand_uid_set(match.group(3))
-    if uidvalidity <= 0 or len(source_uids) != len(destination_uids):
-        raise MutationIdentityError("invalid IMAP COPYUID mapping")
-    try:
-        index = source_uids.index(source_uid)
-    except ValueError:
-        raise MutationIdentityError("IMAP COPYUID omitted moved source UID") from None
-    return uidvalidity, destination_uids[index]
-
-
-def _imap_target_message_matches(client, job: dict, target_folder: str) -> tuple[int, list[int]]:
-    message_id = str(job.get("message_id_header") or "").strip()
-    if not message_id:
-        raise MutationIdentityError("IMAP move recovery requires Message-ID")
-    selected = client.select_folder(target_folder, readonly=False)
-    uidvalidity = int(selected[b"UIDVALIDITY"])
-    if uidvalidity <= 0:
-        raise MutationIdentityError("invalid target IMAP UIDVALIDITY")
-    matches = [int(uid) for uid in client.search(["HEADER", "Message-ID", message_id], charset=None)]
-    if any(uid <= 0 for uid in matches):
-        raise MutationIdentityError("invalid target IMAP UID")
-    return uidvalidity, matches
-
-
-def _imap_recover_moved_message(client, job: dict, target_folder: str) -> tuple[int, int]:
-    uidvalidity, matches = _imap_target_message_matches(client, job, target_folder)
-    if len(matches) != 1:
-        raise MutationIdentityError(
-            f"IMAP move recovery expected exactly one target Message-ID match, found {len(matches)}")
-    return uidvalidity, matches[0]
-
-
-def _imap_assert_move_target_absent(client, job: dict, target_folder: str) -> None:
-    _uidvalidity, matches = _imap_target_message_matches(client, job, target_folder)
-    if matches:
-        raise MutationIdentityError(
-            f"IMAP move target already contains {len(matches)} matching Message-ID message(s)")
-
-
-def _imap_move_projection(
-    account: AccountConfig,
-    target_folder: str,
-    uidvalidity: int,
-    uid: int,
-) -> dict:
-    return {
-        "source_folder": target_folder,
-        "source_folder_id": None,
-        "source_key": make_imap_uid(account.id, account.host, target_folder, uidvalidity, uid),
-    }
-
-
 def _imap_move_outcome_unknown(error: Exception) -> MutationOutcomeUnknown:
     return MutationOutcomeUnknown(f"IMAP MOVE outcome is unknown: {error}")
+
+
+_BATCH_IMAP_CLIENTS = threading.local()
+
+
+def _acquire_imap_client(account: AccountConfig, config: Config):
+    pool: dict[str, object] | None = getattr(_BATCH_IMAP_CLIENTS, "pool", None)
+    if pool is not None and account.id in pool:
+        return pool[account.id], True
+    factory = oauth_client_factory(account, config) if account.oauth is not None else default_client_factory
+    client = factory(account)
+    if pool is not None:
+        pool[account.id] = client
+        return client, True
+    return client, False
+
+
+def _drop_pooled_imap_client(account_id: str) -> None:
+    pool: dict[str, object] | None = getattr(_BATCH_IMAP_CLIENTS, "pool", None)
+    if pool is None:
+        return
+    client = pool.pop(account_id, None)
+    if client is not None:
+        try:
+            client.logout()
+        except Exception:
+            pass
 
 
 def _apply_imap_mutation(config: Config, account: AccountConfig, job: dict) -> dict | None:
@@ -249,8 +167,7 @@ def _apply_imap_mutation(config: Config, account: AccountConfig, job: dict) -> d
         raise MutationUnsupported("POP3 has no safe provider write-back semantics")
 
     folder, expected_uidvalidity, uid = _imap_identity(job)
-    factory = oauth_client_factory(account, config) if account.oauth is not None else default_client_factory
-    client = factory(account)
+    client, pooled = _acquire_imap_client(account, config)
     try:
         operation = job.get("operation")
         attempts = max(1, int(job.get("attempts") or 1))
@@ -372,63 +289,16 @@ def _apply_imap_mutation(config: Config, account: AccountConfig, job: dict) -> d
                 raise MutationOutcomeUnknown(f"IMAP DELETE outcome is unknown: {error}") from error
             return None
         raise MutationUnsupported(f"unsupported IMAP mutation operation: {operation!r}")
+    except (IMAPClientError, OSError, MutationOutcomeUnknown):
+        if pooled:
+            _drop_pooled_imap_client(account.id)
+        raise
     finally:
-        try:
-            client.logout()
-        except Exception:
-            pass
-
-
-def _scope_token(scope: str) -> str:
-    return scope.strip().lower().rstrip("/")
-
-
-def _graph_scope_allows_write(oauth: dict) -> bool:
-    """Fail early only when the stored scope explicitly proves read-only Graph access.
-
-    Older cards can omit scope entirely, and `.default` app scopes do not expose
-    individual delegated permissions in this field. Those cases are allowed to
-    attempt the write and let Graph make the authoritative decision. A recorded
-    Mail.Read token without Mail.ReadWrite can never perform these mutations and
-    requires user re-authorization rather than retries.
-    """
-    raw = str(oauth.get("scope") or "").strip()
-    if not raw:
-        return True
-    tokens = {_scope_token(token) for token in raw.split() if token.strip()}
-    if any(token == "mail.readwrite" or token.endswith("/mail.readwrite") for token in tokens):
-        return True
-    if any(token == "mail.read" or token.endswith("/mail.read") for token in tokens):
-        return False
-    return True
-
-
-def _graph_headers(access_token: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-        "Prefer": GRAPH_IMMUTABLE_PREFER,
-    }
-
-
-def _graph_move_projection(account: AccountConfig, job: dict, body: dict) -> dict:
-    message_id = str(job.get("provider_message_id") or "").strip()
-    returned_id = str(body.get("id") or "").strip()
-    if not returned_id or returned_id != message_id:
-        raise MutationIdentityError("Graph move did not preserve ImmutableId")
-    target_folder = str(job.get("target_folder") or "").strip()
-    target_folder_id = str(body.get("parentFolderId") or "").strip()
-    if not target_folder or not target_folder_id:
-        raise MutationIdentityError("Graph move result missing target folder identity")
-    expected_target_id = str(job.get("target_folder_id") or "").strip()
-    if not expected_target_id or target_folder_id != expected_target_id:
-        raise MutationIdentityError("Graph move result does not match requested destination")
-    return {
-        "source_folder": target_folder,
-        "source_folder_id": target_folder_id,
-        "source_key": graph_source_key(account, message_id),
-        "provider_message_id": returned_id,
-    }
+        if not pooled:
+            try:
+                client.logout()
+            except Exception:
+                pass
 
 
 def _apply_graph_mutation(config: Config, account: AccountConfig, job: dict) -> dict | None:
@@ -441,7 +311,7 @@ def _apply_graph_mutation(config: Config, account: AccountConfig, job: dict) -> 
     if not message_id:
         raise MutationIdentityError("Graph mutation missing ImmutableId")
 
-    with redemption_lock():
+    with acquire_redemption_lock(redemption_lock, account.id):
         refresh_rt_from_config(config, account)
         access_token = graph_access_token(
             account.oauth,
@@ -558,7 +428,7 @@ def execute_mutation(config: Config, account: AccountConfig, job: dict) -> dict 
 
 
 def _retryable(error: Exception) -> bool:
-    if isinstance(error, MutationOutcomeUnknown):
+    if isinstance(error, (MutationOutcomeUnknown, TokenPersistenceError)):
         return True
     # HTTPError is a subclass of OSError (via IOError), so its status-code
     # discrimination must be checked before the generic OSError branch.
@@ -597,67 +467,77 @@ def process_mutation_jobs(config: Config, *, limit: int = CLAIM_LIMIT) -> dict:
     failures = []
     account_map = {str(account.id): account for account in config.accounts}
     fetched_accounts = False
-    for destination in config.destinations:
-        # Keep the public primary interface (and rollout tests) unchanged.
-        origin = config if destination.id == "primary" else destination
-        try:
-            if destination.id == "primary":
-                lease_token, jobs = claim_mutation_jobs(config, limit=limit)
-            else:
-                lease_token, jobs = _claim_destination_jobs(destination, limit=limit)
-        except Exception as error:
-            failures.append((f"{destination.id} claim", error))
-            continue
-        result["claimed"] += len(jobs)
-        if not jobs:
-            continue
-
-        missing_ids = {str(job.get("account_id") or "") for job in jobs} - set(account_map)
-        account_fetch_failed = False
-        if missing_ids and not fetched_accounts:
+    prev_pool = getattr(_BATCH_IMAP_CLIENTS, "pool", None)
+    pool: dict[str, object] = {}
+    _BATCH_IMAP_CLIENTS.pool = pool
+    try:
+        for destination in config.destinations:
+            # Keep the public primary interface (and rollout tests) unchanged.
+            origin = config if destination.id == "primary" else destination
             try:
-                accounts = fetch_user_accounts(config.worker_base_url, config.admin_token, raise_on_error=True)
-                account_map.update((account.id, account) for account in accounts
-                                   if account.id not in account_map)
-                fetched_accounts = True
+                if destination.id == "primary":
+                    lease_token, jobs = claim_mutation_jobs(config, limit=limit)
+                else:
+                    lease_token, jobs = _claim_destination_jobs(destination, limit=limit)
             except Exception as error:
-                failures.append((f"{destination.id} account fetch", error))
-                account_fetch_failed = True
-                # Local credentials can still service other jobs/queues.
-
-        for job in jobs:
-            job_id = str(job.get("id") or "")
-            account = account_map.get(str(job.get("account_id") or ""))
-            status = "succeeded"
-            report = {}
-            if not account:
-                status = "retry" if account_fetch_failed else "failed"
-                report["error"] = "mail account configuration unavailable"
-                if account_fetch_failed:
-                    report["retry_after_ms"] = 5_000
-            else:
-                try:
-                    if account.user_managed:
-                        assert_public_user_account(account)
-                    report["projection"] = execute_mutation(config, account, job)
-                except MutationUnsupported as error:
-                    status, report = "unsupported", {"error": str(error)}
-                except (MutationIdentityError, UnsafeMailTargetError) as error:
-                    status, report = "failed", {"error": str(error)}
-                except Exception as error:
-                    status, report = "failed", {"error": str(error)}
-                    if _retryable(error):
-                        status = "retry"
-                        attempts = max(1, int(job.get("attempts") or 1))
-                        report["retry_after_ms"] = min(300_000, 5_000 * (2 ** max(0, attempts - 1)))
-            # Transport failure while reporting is not a provider failure and
-            # must never be turned into an acknowledged success/retry/failure.
-            try:
-                report_mutation_result(origin, job_id, lease_token, status, **report)
-            except Exception as error:
-                failures.append((f"{destination.id} result job {job_id}", error))
+                failures.append((f"{destination.id} claim", error))
                 continue
-            result["retried" if status == "retry" else status] += 1
+            result["claimed"] += len(jobs)
+            if not jobs:
+                continue
+
+            missing_ids = {str(job.get("account_id") or "") for job in jobs} - set(account_map)
+            account_fetch_failed = False
+            if missing_ids and not fetched_accounts:
+                try:
+                    accounts = fetch_user_accounts(config.worker_base_url, config.admin_token, raise_on_error=True)
+                    account_map.update((account.id, account) for account in accounts
+                                       if account.id not in account_map)
+                    fetched_accounts = True
+                except Exception as error:
+                    failures.append((f"{destination.id} account fetch", error))
+                    account_fetch_failed = True
+                    # Local credentials can still service other jobs/queues.
+
+            for job in jobs:
+                job_id = str(job.get("id") or "")
+                account = account_map.get(str(job.get("account_id") or ""))
+                status = "succeeded"
+                report = {}
+                if not account:
+                    status = "retry" if account_fetch_failed else "failed"
+                    report["error"] = "mail account configuration unavailable"
+                    if account_fetch_failed:
+                        report["retry_after_ms"] = 5_000
+                else:
+                    try:
+                        if account.user_managed:
+                            assert_public_user_account(account)
+                        report["projection"] = execute_mutation(config, account, job)
+                    except MutationUnsupported as error:
+                        status, report = "unsupported", {"error": str(error)}
+                    except (MutationIdentityError, UnsafeMailTargetError) as error:
+                        status, report = "failed", {"error": str(error)}
+                    except Exception as error:
+                        status, report = "failed", {"error": str(error)}
+                        if _retryable(error):
+                            status = "retry"
+                            report["retry_after_ms"] = queue_retry_backoff_ms(job)
+                # Transport failure while reporting is not a provider failure and
+                # must never be turned into an acknowledged success/retry/failure.
+                try:
+                    report_mutation_result(origin, job_id, lease_token, status, **report)
+                except Exception as error:
+                    failures.append((f"{destination.id} result job {job_id}", error))
+                    continue
+                result["retried" if status == "retry" else status] += 1
+    finally:
+        _BATCH_IMAP_CLIENTS.pool = prev_pool
+        for client in pool.values():
+            try:
+                client.logout()
+            except Exception:
+                pass
 
     if failures:
         raise MutationBatchError(failures, result) from failures[0][1]

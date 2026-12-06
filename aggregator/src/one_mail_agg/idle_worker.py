@@ -6,6 +6,17 @@ from typing import Any, Callable
 from imapclient import IMAPClient
 
 from .config import Config, AccountConfig
+from .d1_quota import D1QuotaGate
+from .idle_helpers import (
+    _enable_socket_keepalive,
+    _folder_key,
+    _idle_fingerprint,
+    _is_msa_like,
+    _is_netease,
+    _is_netease_rate_limit,
+    _is_qq_mail,
+    _reconnect_backoff,
+)
 from .state import SyncState
 from .sync import sync_imap, sync_warning, default_client_factory
 from .oauth import oauth_client_factory, normalize_provider
@@ -44,19 +55,6 @@ def is_idle_worker_active(account_id: str) -> bool:
         return worker is not None and worker.is_alive() and not worker.is_stopped()
 
 
-def _idle_fingerprint(acc: AccountConfig) -> tuple:
-    return (
-        str(acc.host or "").strip().lower(),
-        int(acc.port),
-        bool(acc.use_ssl),
-        str(acc.username or "").strip().lower(),
-    )
-
-
-def _folder_key(acc: AccountConfig) -> tuple[str, ...]:
-    return tuple(str(folder).strip() for folder in (acc.folders or []))
-
-
 def _mark_idle_unsupported(acc: AccountConfig) -> None:
     with _lock:
         _idle_unsupported[acc.id] = _idle_fingerprint(acc)
@@ -83,52 +81,6 @@ def is_idle_worker_degraded(account_id: str) -> bool:
         return bool(entry and entry[1] > time.monotonic())
 
 
-def _reconnect_backoff(consecutive_errors: int) -> int:
-    return min(30, 2 ** min(max(1, consecutive_errors), 5))
-
-
-def _enable_socket_keepalive(client: Any) -> None:
-    """为 IMAPClient 底层 socket 开启 TCP keepalive，防云端/NAT 网关 60~120s 静默老化"""
-    import socket
-    sock = getattr(getattr(client, "_imap", None), "sock", None)
-    if sock is None:
-        return
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        if hasattr(socket, "TCP_KEEPIDLE"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
-        if hasattr(socket, "TCP_KEEPINTVL"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
-        if hasattr(socket, "TCP_KEEPCNT"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
-        if hasattr(socket, "TCP_KEEPALIVE"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30)
-    except Exception as e:
-        log.debug("Failed to set SO_KEEPALIVE on client socket: %s", e)
-
-
-def _is_netease(acc: AccountConfig) -> bool:
-    """判断是否为网易系邮箱（163/126/yeah/Coremail）。
-    网易邮箱具有极严格的频控与流量保护（'登录太频繁'/'流量使用已超过上限'），
-    严禁短频轮询或全量扫描。
-    """
-    host = str(acc.host or "").strip().lower()
-    source = str(acc.source or "").strip().lower()
-    return source == "imap_163" or host in ("imap.163.com", "imap.126.com", "imap.yeah.net")
-
-
-def _is_qq_mail(acc: AccountConfig) -> bool:
-    """判断是否为腾讯 QQ/Foxmail 邮箱。
-    腾讯 QQ 邮箱服务端虽然返回 IDLE capability，但由于其服务端架构（依赖内部
-    APNs / 微信通道），在 IMAP 长连接上不会主动下发未标记的 * <n> EXISTS 实时推信包，
-    必须由客户端主动发送 DONE / 刷新指令才能触发服务端核对新信。
-    因此对 QQ 邮箱采用 5 秒的主动 IDLE 刷新周期，彻底消除 60 秒的静默等待延迟。
-    """
-    host = str(acc.host or "").strip().lower()
-    source = str(acc.source or "").strip().lower()
-    return source == "imap_qq" or host in ("imap.qq.com", "imap.foxmail.com")
-
-
 class ImapIdleWorker(threading.Thread):
     """One long-lived IDLE worker per IMAP account with polling fallback."""
 
@@ -143,11 +95,13 @@ class ImapIdleWorker(threading.Thread):
         noop_poll_interval_seconds: int = 30,
         max_session_seconds: int = _MAX_IDLE_SESSION_SECONDS,
         max_session_cycles: int = _MAX_IDLE_SESSION_CYCLES,
+        quota_gate: D1QuotaGate | None = None,
     ):
         super().__init__(name=f"idle-{account.id}", daemon=True)
         self.config = config
         self.account = account
         self.state = state
+        self.quota_gate = quota_gate
         self.client_factory = client_factory
         self.enable_noop_fallback = enable_noop_fallback
         self.max_session_seconds = max_session_seconds
@@ -246,6 +200,10 @@ class ImapIdleWorker(threading.Thread):
         client: IMAPClient | None = None
 
         while not self.is_stopped():
+            if self.quota_gate is not None and self.quota_gate.paused_until() is not None:
+                if self._stop_event.wait(min(30, self.idle_refresh_seconds)):
+                    break
+                continue
             if self.state.should_skip_account(self.account.id):
                 _, skip_until_ts = self.state.get_fail_state(self.account.id)
                 log.info("IDLE worker exit for %s: circuit-breaker open until ts=%.0f",
@@ -288,10 +246,24 @@ class ImapIdleWorker(threading.Thread):
                 cycles_since_connect = 0
 
                 while not self.is_stopped():
+                    if self.quota_gate is not None and self.quota_gate.paused_until() is not None:
+                        log.info("IDLE worker exit for %s (inner loop): D1 quota pause active",
+                                 self.account.id)
+                        try:
+                            client.logout()
+                        except Exception:
+                            pass
+                        client = None
+                        break
                     if self.state.should_skip_account(self.account.id):
                         _, skip_until_ts = self.state.get_fail_state(self.account.id)
                         log.info("IDLE worker exit for %s (inner loop): circuit-breaker open until ts=%.0f",
                                  self.account.id, skip_until_ts)
+                        try:
+                            client.logout()
+                        except Exception:
+                            pass
+                        client = None
                         break
 
                     if has_idle:
@@ -301,6 +273,11 @@ class ImapIdleWorker(threading.Thread):
                         client.idle_done()
 
                         if self.is_stopped():
+                            try:
+                                client.logout()
+                            except Exception:
+                                pass
+                            client = None
                             break
 
                         has_event = bool(responses)
@@ -394,11 +371,20 @@ class ImapIdleWorker(threading.Thread):
                 retry_at = quota_retry_at(e)
                 if retry_at is not None:
                     now = time.time()
+                    if self.quota_gate is not None:
+                        self.quota_gate.record(retry_at, now=now)
                     self.state.record_rate_limit_backoff(
                         self.account.id, backoff_sec=max(1, retry_at - now), now=now,
                         error=str(e), error_kind=kind)
                     log.warning("Account %s database quota exhausted; sync paused until UTC epoch %.0f",
                                 self.account.id, retry_at)
+                    return
+
+                if _is_netease(self.account) and _is_netease_rate_limit(e):
+                    self.state.record_rate_limit_backoff(
+                        self.account.id, backoff_sec=1800, error=str(e), error_kind="ratelimit")
+                    log.warning("Account %s NetEase rate-limited in IDLE (%s); backing off 1800s",
+                                self.account.id, e)
                     return
 
                 # 连接类失败只需可见性（last_error 上健康页），不套用主循环的
@@ -429,23 +415,6 @@ class ImapIdleWorker(threading.Thread):
         log.info("IMAP IDLE worker stopped for account %s", self.account.id)
 
 
-def _is_msa_like(acc: AccountConfig) -> bool:
-    if acc.oauth is None:
-        return False
-    host = (acc.host or "").strip().lower()
-    outlook_hosts = {
-        "outlook.office365.com", "outlook.office.com", "imap-mail.outlook.com",
-        "outlook.nohav.net",
-    }
-    if host in outlook_hosts:
-        return True
-    try:
-        provider = normalize_provider((acc.oauth.get("provider") if isinstance(acc.oauth, dict) else None))
-    except AttributeError:
-        return False
-    return provider == "msa"
-
-
 def _resolve_client_factory(acc: AccountConfig, config: Config | None = None):
     if acc.oauth is not None:
         try:
@@ -463,7 +432,26 @@ def _resolve_client_factory(acc: AccountConfig, config: Config | None = None):
     return default_client_factory
 
 
-def ensure_idle_workers(config: Config, state: SyncState, accounts: list[AccountConfig]) -> None:
+def stop_all_idle_workers(timeout: float = 5.0) -> None:
+    """Signal all IDLE workers to stop and join them outside the registry lock."""
+    with _lock:
+        workers = list(_active_idle_workers.values())
+    for w in workers:
+        w.stop()
+    deadline = time.monotonic() + timeout
+    for w in workers:
+        remaining = max(0.0, deadline - time.monotonic())
+        join_fn = getattr(w, "join", None)
+        if callable(join_fn):
+            join_fn(timeout=remaining)
+    with _lock:
+        _active_idle_workers.clear()
+        _active_idle_folders.clear()
+
+
+def ensure_idle_workers(config: Config, state: SyncState, accounts: list[AccountConfig],
+                        quota_gate: D1QuotaGate | None = None) -> None:
+    to_join: list[tuple[str, ImapIdleWorker]] = []
     with _lock:
         current_ids = {a.id for a in accounts}
 
@@ -483,6 +471,32 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
                     registry.pop(aid, None)
 
         for acc in accounts:
+            folders = _folder_key(acc)
+            previous_folders = _active_idle_folders.get(acc.id)
+            if previous_folders is not None and previous_folders != folders:
+                stale = _active_idle_workers.get(acc.id)
+                if stale is not None:
+                    stale.stop()
+                    to_join.append((acc.id, stale))
+
+    # Perform blocking join() OUTSIDE _lock so status queries never stall.
+    still_alive: set[str] = set()
+    for aid, stale in to_join:
+        join_fn = getattr(stale, "join", None)
+        if callable(join_fn):
+            join_fn(timeout=1.0)
+        if stale.is_alive():
+            still_alive.add(aid)
+
+    with _lock:
+        for aid, stale in to_join:
+            if aid not in still_alive and _active_idle_workers.get(aid) is stale:
+                _active_idle_workers.pop(aid, None)
+                _active_idle_folders.pop(aid, None)
+
+        for acc in accounts:
+            if acc.id in still_alive:
+                continue
             if state.should_skip_account(acc.id):
                 active = _active_idle_workers.get(acc.id)
                 if active is not None:
@@ -520,25 +534,12 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
                     _idle_retry_after.pop(acc.id, None)
 
             folders = _folder_key(acc)
-            previous_folders = _active_idle_folders.get(acc.id)
-            if previous_folders is not None and previous_folders != folders:
-                stale = _active_idle_workers.get(acc.id)
-                if stale is not None:
-                    stale.stop()
-                    join_fn = getattr(stale, "join", None)
-                    if callable(join_fn):
-                        join_fn(timeout=1.0)
-                    if stale.is_alive():
-                        continue
-                    _active_idle_workers.pop(acc.id, None)
-                _active_idle_folders.pop(acc.id, None)
-                log.info("account %s sync folders changed %s -> %s; restarting IDLE worker",
-                         acc.id, previous_folders, folders)
-
             worker = _active_idle_workers.get(acc.id)
             if worker is None or not worker.is_alive():
                 worker = ImapIdleWorker(config, acc, state,
                                         client_factory=_resolve_client_factory(acc, config))
+                if quota_gate is not None:
+                    worker.quota_gate = quota_gate
                 worker.start()
                 _active_idle_workers[acc.id] = worker
             _active_idle_folders[acc.id] = folders

@@ -2,9 +2,13 @@ name: Outbound Send Smoke Test
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -25,49 +29,44 @@ jobs:
       - name: Write wrangler.toml
         env:
           WRANGLER_TOML_CONTENT: ${{ secrets.BACKEND_TOML }}
-        run: printf '%s\n' "$WRANGLER_TOML_CONTENT" > worker/wrangler.toml
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$WRANGLER_TOML_CONTENT" > worker/wrangler.toml
+          chmod 600 worker/wrangler.toml
 
       - name: Probe live API
         run: |
-          set -u
+          set -euo pipefail
           API=https://mail-api.mangoqwq.com
           echo "=== GET / ==="
-          curl -sS -m 15 -o /dev/stdout -w "\n[http %{http_code} ip %{remote_ip}]\n" "$API/" || true
+          curl -sS -m 15 -o /dev/null -w "[http %{http_code}]\n" "$API/"
           echo "=== GET /admin/unified/mail_accounts (unauth, expect 401) ==="
-          curl -sS -m 15 -o /dev/stdout -w "\n[http %{http_code}]\n" "$API/admin/unified/mail_accounts" || true
-
-      - name: Peek D1 production state
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          set -u
-          cd worker/
-          echo "=== users + roles ==="
-          pnpm exec wrangler d1 execute DB --remote --command \
-            "SELECT u.id, u.user_email, r.role_text FROM users u LEFT JOIN user_roles r ON r.user_id=u.id ORDER BY u.id LIMIT 20" \
-            --json 2>/dev/null | python3 -m json.tool || echo "(query failed)"
-          echo "=== user_mail_accounts ==="
-          pnpm exec wrangler d1 execute DB --remote --command \
-            "SELECT id, user_id, source, username, enabled, can_send, CASE WHEN cred_enc IS NOT NULL THEN 1 ELSE 0 END AS has_cred, CASE WHEN oauth_enc IS NOT NULL THEN 1 ELSE 0 END AS has_oauth FROM user_mail_accounts ORDER BY created_at DESC LIMIT 20" \
-            --json 2>/dev/null | python3 -m json.tool || echo "(query failed)"
-          echo "=== outbound_mail_jobs recent ==="
-          pnpm exec wrangler d1 execute DB --remote --command \
-            "SELECT id, account_id, from_addr, to_addr, subject, provider, status, attempts, last_error, provider_message_id FROM outbound_mail_jobs ORDER BY created_at DESC LIMIT 20" \
-            --json 2>/dev/null | python3 -m json.tool || echo "(query failed)"
-          echo "=== sendbox external_account recent ==="
-          pnpm exec wrangler d1 execute DB --remote --command \
-            "SELECT id, address, source, channel, provider_message_id, created_at FROM sendbox WHERE source='external_account' ORDER BY id DESC LIMIT 10" \
-            --json 2>/dev/null | python3 -m json.tool || echo "(query failed)"
+          code=$(curl -sS -m 15 -o /dev/null -w "%{http_code}" "$API/admin/unified/mail_accounts")
+          echo "[http $code]"
+          [ "$code" = "401" ]
 
       - name: Full outbound send test
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          set -u
+          set -euo pipefail
           cd worker/
           API=https://mail-api.mangoqwq.com
+
+          MODIFIED_ACCOUNTS=()
+          cleanup() {
+            for entry in "${MODIFIED_ACCOUNTS[@]:-}"; do
+              [ -n "$entry" ] || continue
+              acct_id="${entry%%:*}"
+              prev_can_send="${entry#*:}"
+              pnpm exec wrangler d1 execute DB --remote --yes --command \
+                "UPDATE user_mail_accounts SET can_send=${prev_can_send} WHERE id='${acct_id}'" >/dev/null 2>&1 || true
+            done
+            rm -f wrangler.toml /tmp/jwt_secret.txt
+          }
+          trap cleanup EXIT
 
           d1q() {
             pnpm exec wrangler d1 execute DB --remote --command "$1" --json 2>/dev/null \
@@ -84,146 +83,106 @@ jobs:
           "
           }
 
-          # 1. Pick a send-capable external account that actually has credentials.
-          #    QQ/163/custom need cred_enc (app-password); Gmail/Outlook need oauth_enc
-          #    (OAuth2 refresh token). Prefer app-password accounts first.
-          ACCOUNT_JSON=$(d1q "SELECT a.id AS account_id, a.user_id, a.source, a.username, u.user_email, CASE WHEN a.cred_enc IS NOT NULL THEN 1 ELSE 0 END AS has_cred, CASE WHEN a.oauth_enc IS NOT NULL THEN 1 ELSE 0 END AS has_oauth FROM user_mail_accounts a JOIN users u ON u.id=a.user_id WHERE (a.source IN ('imap_qq','imap_163','imap_custom') AND a.cred_enc IS NOT NULL) OR (a.source IN ('imap_gmail','imap_outlook','msa','graph_outlook') AND a.oauth_enc IS NOT NULL) ORDER BY CASE WHEN a.source IN ('imap_qq','imap_163','imap_custom') THEN 0 ELSE 1 END, a.created_at DESC LIMIT 1")
+          ACCOUNT_JSON=$(d1q "SELECT a.id AS account_id, a.user_id, a.source, a.username, a.can_send, u.user_email FROM user_mail_accounts a JOIN users u ON u.id=a.user_id WHERE (a.source IN ('imap_qq','imap_163','imap_custom') AND a.cred_enc IS NOT NULL) OR (a.source IN ('imap_gmail','imap_outlook','msa','graph_outlook') AND a.oauth_enc IS NOT NULL) ORDER BY CASE WHEN a.source IN ('imap_qq','imap_163','imap_custom') THEN 0 ELSE 1 END, a.created_at DESC LIMIT 1")
           if [ -z "$ACCOUNT_JSON" ]; then
-            echo "RESULT: no external mail account exists in production; cannot run a live send test."
+            echo "RESULT: no external mail account exists in production; skipping live send test."
             exit 0
           fi
-          echo "Picked account: $ACCOUNT_JSON"
+
           ACCOUNT_ID=$(echo "$ACCOUNT_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['account_id'])")
           USER_ID=$(echo "$ACCOUNT_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['user_id'])")
           USER_EMAIL=$(echo "$ACCOUNT_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['user_email'])")
           FROM_ADDR=$(echo "$ACCOUNT_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['username'])")
+          PREV_CAN_SEND=$(echo "$ACCOUNT_JSON" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('can_send') or 0))")
+          SOURCE=$(echo "$ACCOUNT_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['source'])")
+          echo "::add-mask::$USER_EMAIL"
+          echo "::add-mask::$FROM_ADDR"
+          echo "Picked account_id=$ACCOUNT_ID source=$SOURCE"
 
-          # 2. Enable can_send directly in D1 (equivalent to the admin toggle).
-          pnpm exec wrangler d1 execute DB --remote --yes --command \
-            "UPDATE user_mail_accounts SET can_send=1 WHERE id='${ACCOUNT_ID}'" >/dev/null 2>&1
-          echo "can_send enabled for $ACCOUNT_ID"
+          if [ "$PREV_CAN_SEND" -eq 0 ]; then
+            pnpm exec wrangler d1 execute DB --remote --yes --command \
+              "UPDATE user_mail_accounts SET can_send=1 WHERE id='${ACCOUNT_ID}'" >/dev/null
+            MODIFIED_ACCOUNTS+=("${ACCOUNT_ID}:0")
+          fi
 
-          # 3. Mint a user JWT with the deployment's JWT_SECRET. The secret is read
-          #    from the workflow-written wrangler.toml, masked, and never echoed.
-          python3 - <<'PY' > /tmp/jwt_secret.txt
-          import re
-          with open('wrangler.toml', encoding='utf-8') as handle:
-              m = re.search(r'JWT_SECRET\s*=\s*"([^"]+)"', handle.read())
-          print(m.group(1) if m else '')
+          JWT_SECRET=$(python3 - <<'PY'
+          import tomllib
+          with open('wrangler.toml', 'rb') as f:
+              print(tomllib.load(f).get('vars', {}).get('JWT_SECRET', ''))
           PY
-          JWT_SECRET=$(cat /tmp/jwt_secret.txt)
-          rm -f /tmp/jwt_secret.txt
+          )
           if [ -z "$JWT_SECRET" ]; then
-            echo "RESULT: JWT_SECRET not found in wrangler.toml; cannot mint token."
-            exit 0
+            echo "::error::JWT_SECRET not found in wrangler.toml"
+            exit 1
           fi
           echo "::add-mask::$JWT_SECRET"
 
-          EXP=$(( $(date +%s) + 1800 ))
-          USER_TOKEN=$(JWT_SECRET="$JWT_SECRET" USER_ID="$USER_ID" USER_EMAIL="$USER_EMAIL" EXP="$EXP" node -e '
-          const crypto = require("crypto");
-          const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
-          const head = b64({ alg: "HS256", typ: "JWT" });
-          const body = b64({ user_id: Number(process.env.USER_ID), user_email: process.env.USER_EMAIL, exp: Number(process.env.EXP) });
-          const data = head + "." + body;
-          const sig = crypto.createHmac("sha256", process.env.JWT_SECRET).update(data).digest("base64url");
-          process.stdout.write(data + "." + sig);
-          ')
-          echo "::add-mask::$USER_TOKEN"
+          mint_token() {
+            local uid="$1" uemail="$2" exp
+            exp=$(( $(date +%s) + 1800 ))
+            local tok
+            tok=$(JWT_SECRET="$JWT_SECRET" USER_ID="$uid" USER_EMAIL="$uemail" EXP="$exp" node -e '
+            const crypto = require("crypto");
+            const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+            const data = b64({ alg: "HS256", typ: "JWT" }) + "." + b64({ user_id: Number(process.env.USER_ID), user_email: process.env.USER_EMAIL, exp: Number(process.env.EXP) });
+            const sig = crypto.createHmac("sha256", process.env.JWT_SECRET).update(data).digest("base64url");
+            process.stdout.write(data + "." + sig);
+            ')
+            printf '%s' "$tok"
+          }
 
-          # 4. Submit the outbound send through the real endpoint.
-          SUBJECT="Outbound smoke $(date -u +%Y%m%dT%H%M%SZ)"
-          PAYLOAD=$(SUBJECT="$SUBJECT" ACCOUNT_ID="$ACCOUNT_ID" FROM_ADDR="$FROM_ADDR" TO_MAIL="$USER_EMAIL" python3 -c '
-          import json, os
-          print(json.dumps({
-            "account_id": os.environ["ACCOUNT_ID"],
-            "from_addr": os.environ["FROM_ADDR"],
-            "from_name": "Outbound Smoke",
-            "to_mail": os.environ["TO_MAIL"],
-            "to_name": "Smoke",
-            "subject": os.environ["SUBJECT"],
-            "content": "Production smoke test of external-account outbound send.",
-            "is_html": False,
-          }))
-          ')
-          echo "=== POST /api/send_mail/external ==="
-          RESP=$(curl -sS -m 30 -w "\n[http %{http_code}]" \
-            -X POST \
-            -H "x-user-token: $USER_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD" \
-            "$API/api/send_mail/external" || true)
-          echo "$RESP"
-          JOB_ID=$(echo "$RESP" | head -1 | python3 -c "import sys,json;print(json.load(sys.stdin).get('job_id',''))" 2>/dev/null || true)
-          echo "JOB_ID=$JOB_ID"
-
-          # 5. Wait for the aggregator daemon to claim + send + report. The daemon
-          #    drains the outbound queue on its ~5s mutation tick, and a send plus
-          #    Sent-folder reconciliation can take time, so poll for a terminal
-          #    state instead of a fixed sleep.
-          echo "Polling for a terminal job state (up to 4 minutes)..."
-          STATUS=""
-          for i in $(seq 1 48); do
-            sleep 5
-            STATUS=$(d1q "SELECT status, attempts, COALESCE(last_error,'') AS last_error, COALESCE(provider_message_id,'') AS provider_message_id FROM outbound_mail_jobs WHERE id='${JOB_ID}'" 2>/dev/null)
-            if [ -n "$STATUS" ]; then
-              CUR=$(echo "$STATUS" | python3 -c "import sys,json;print(json.load(sys.stdin).get('status',''))" 2>/dev/null || true)
-              echo "poll $i: status=$CUR"
-              case "$CUR" in
-                succeeded|failed|unsupported)
-                  break ;;
-              esac
+          run_send_test() {
+            local acct_id="$1" uid="$2" uemail="$3" from_addr="$4" subj="$5"
+            local tok payload resp http_code job_id status cur
+            tok=$(mint_token "$uid" "$uemail")
+            echo "::add-mask::$tok"
+            payload=$(SUBJ="$subj" ACCOUNT_ID="$acct_id" FROM_ADDR="$from_addr" TO_MAIL="$uemail" python3 -c 'import json,os; print(json.dumps({"account_id":os.environ["ACCOUNT_ID"],"from_addr":os.environ["FROM_ADDR"],"from_name":"Outbound Smoke","to_mail":os.environ["TO_MAIL"],"to_name":"Smoke","subject":os.environ["SUBJ"],"content":"Production smoke test of external-account outbound send.","is_html":False}))')
+            resp=$(curl -sS -m 30 -w "\n%{http_code}" -X POST -H "x-user-token: $tok" -H "Content-Type: application/json" -d "$payload" "$API/api/send_mail/external")
+            http_code=$(printf '%s' "$resp" | tail -1)
+            echo "enqueue http=$http_code"
+            if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+              echo "::error::Failed to enqueue outbound smoke send (HTTP $http_code)"
+              return 1
             fi
-          done
-
-          # 6. Verify job terminal state.
-          if [ -n "$JOB_ID" ]; then
-            echo "=== final outbound job row ==="
-            echo "$STATUS" | python3 -m json.tool || pnpm exec wrangler d1 execute DB --remote --command \
-              "SELECT status, attempts, provider_message_id, last_error, completed_at FROM outbound_mail_jobs WHERE id='${JOB_ID}'" \
-              --json 2>/dev/null | python3 -m json.tool || true
-          fi
-
-          echo "=== sendbox row for this subject ==="
-          pnpm exec wrangler d1 execute DB --remote --command \
-            "SELECT id, address, source, channel, provider_message_id, created_at FROM sendbox WHERE address='${FROM_ADDR}' ORDER BY id DESC LIMIT 3" \
-            --json 2>/dev/null | python3 -m json.tool || true
-
-          # 7. Second send: an app-password Gmail account (no OAuth blob) must now
-          #    route through app-password SMTP instead of "has no OAuth config".
-          GM=$(d1q "SELECT a.id AS account_id, a.source, a.username, u.user_email, CASE WHEN a.cred_enc IS NOT NULL THEN 1 ELSE 0 END AS has_cred, CASE WHEN a.oauth_enc IS NOT NULL THEN 1 ELSE 0 END AS has_oauth FROM user_mail_accounts a JOIN users u ON u.id=a.user_id WHERE a.source='imap_gmail' AND a.cred_enc IS NOT NULL ORDER BY a.created_at DESC LIMIT 1")
-          echo "Gmail account: $GM"
-          if [ -n "$GM" ]; then
-            GM_ID=$(echo "$GM" | python3 -c "import sys,json;print(json.load(sys.stdin)['account_id'])")
-            GM_ADDR=$(echo "$GM" | python3 -c "import sys,json;print(json.load(sys.stdin)['username'])")
-            pnpm exec wrangler d1 execute DB --remote --yes --command \
-              "UPDATE user_mail_accounts SET can_send=1 WHERE id='${GM_ID}'" >/dev/null 2>&1
-            GSUBJ="Gmail app-password smoke $(date -u +%Y%m%dT%H%M%SZ)"
-            GPAYLOAD=$(GSUBJ="$GSUBJ" ACCOUNT_ID="$GM_ID" FROM_ADDR="$GM_ADDR" TO_MAIL="$USER_EMAIL" python3 -c 'import json,os; print(json.dumps({"account_id":os.environ["ACCOUNT_ID"],"from_addr":os.environ["FROM_ADDR"],"from_name":"Gmail Smoke","to_mail":os.environ["TO_MAIL"],"to_name":"Smoke","subject":os.environ["GSUBJ"],"content":"Gmail app-password outbound smoke test.","is_html":False}))')
-            echo "=== POST /api/send_mail/external (Gmail) ==="
-            GRESP=$(curl -sS -m 30 -w "\n[http %{http_code}]" \
-              -X POST \
-              -H "x-user-token: $USER_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d "$GPAYLOAD" \
-              "$API/api/send_mail/external" || true)
-            echo "$GRESP"
-            GJOB_ID=$(echo "$GRESP" | head -1 | python3 -c "import sys,json;print(json.load(sys.stdin).get('job_id',''))" 2>/dev/null || true)
-            echo "GJOB_ID=$GJOB_ID"
-            GSTATUS=""
+            job_id=$(printf '%s' "$resp" | head -1 | python3 -c "import sys,json;print(json.load(sys.stdin).get('job_id',''))" 2>/dev/null || true)
+            if [ -z "$job_id" ]; then
+              echo "::error::Missing job_id in enqueue response"
+              return 1
+            fi
+            echo "JOB_ID=$job_id"
+            cur=""
             for i in $(seq 1 48); do
               sleep 5
-              GSTATUS=$(d1q "SELECT status, attempts, COALESCE(last_error,'') AS last_error, COALESCE(provider_message_id,'') AS provider_message_id FROM outbound_mail_jobs WHERE id='${GJOB_ID}'" 2>/dev/null)
-              if [ -n "$GSTATUS" ]; then
-                GCUR=$(echo "$GSTATUS" | python3 -c "import sys,json;print(json.load(sys.stdin).get('status',''))" 2>/dev/null || true)
-                echo "gmail poll: status=$GCUR"
-                case "$GCUR" in
-                  succeeded|failed|unsupported) break ;;
+              status=$(d1q "SELECT status, attempts, COALESCE(last_error,'') AS last_error FROM outbound_mail_jobs WHERE id='${job_id}'" 2>/dev/null || true)
+              if [ -n "$status" ]; then
+                cur=$(echo "$status" | python3 -c "import sys,json;print(json.load(sys.stdin).get('status',''))" 2>/dev/null || true)
+                echo "poll $i: status=$cur"
+                case "$cur" in
+                  succeeded) return 0 ;;
+                  failed|unsupported) echo "::error::Outbound smoke job $job_id ended in $cur"; return 1 ;;
                 esac
               fi
             done
-            echo "=== final Gmail outbound job row ==="
-            echo "$GSTATUS" | python3 -m json.tool
-          fi
+            echo "::error::Timed out waiting for outbound smoke job $job_id (last=$cur)"
+            return 1
+          }
 
+          run_send_test "$ACCOUNT_ID" "$USER_ID" "$USER_EMAIL" "$FROM_ADDR" "Outbound smoke $(date -u +%Y%m%dT%H%M%SZ)"
+
+          GM=$(d1q "SELECT a.id AS account_id, a.user_id, a.username, a.can_send, u.user_email FROM user_mail_accounts a JOIN users u ON u.id=a.user_id WHERE a.source='imap_gmail' AND a.cred_enc IS NOT NULL ORDER BY a.created_at DESC LIMIT 1")
+          if [ -n "$GM" ]; then
+            GM_ID=$(echo "$GM" | python3 -c "import sys,json;print(json.load(sys.stdin)['account_id'])")
+            GM_UID=$(echo "$GM" | python3 -c "import sys,json;print(json.load(sys.stdin)['user_id'])")
+            GM_UEMAIL=$(echo "$GM" | python3 -c "import sys,json;print(json.load(sys.stdin)['user_email'])")
+            GM_ADDR=$(echo "$GM" | python3 -c "import sys,json;print(json.load(sys.stdin)['username'])")
+            GM_PREV=$(echo "$GM" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('can_send') or 0))")
+            echo "::add-mask::$GM_UEMAIL"
+            echo "::add-mask::$GM_ADDR"
+            if [ "$GM_PREV" -eq 0 ]; then
+              pnpm exec wrangler d1 execute DB --remote --yes --command \
+                "UPDATE user_mail_accounts SET can_send=1 WHERE id='${GM_ID}'" >/dev/null
+              MODIFIED_ACCOUNTS+=("${GM_ID}:0")
+            fi
+            run_send_test "$GM_ID" "$GM_UID" "$GM_UEMAIL" "$GM_ADDR" "Gmail app-password smoke $(date -u +%Y%m%dT%H%M%SZ)"
+          fi
           echo "SMOKE TEST COMPLETE"

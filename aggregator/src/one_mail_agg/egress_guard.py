@@ -20,7 +20,7 @@ import ipaddress
 import os
 import socket
 from typing import Iterable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 # The local SOCKS5 tunnel used for overseas IMAP hosts and the local proxy (Mihomo)
 # are the only loopback destinations the aggregator may connect to.
@@ -34,7 +34,28 @@ _DEFAULT_ALLOWED_LOOPBACKS: set[tuple[ipaddress._BaseAddress, int]] = {
     (ipaddress.ip_address("127.0.0.1"), 7897),   # Local HTTP/SOCKS proxy (Mihomo)
     (ipaddress.ip_address("::1"), 7897),
 }
+_EXPLICIT_ALLOWED_LOOPBACKS: set[tuple[ipaddress._BaseAddress, int]] = set()
 _ALLOWED_LOOPBACKS: set[tuple[ipaddress._BaseAddress, int]] = set(_DEFAULT_ALLOWED_LOOPBACKS)
+
+
+def allow_loopback_target(url: str | None) -> None:
+    """Permit a configured loopback HTTP(S) target such as local attachment storage."""
+    raw = str(url or "").strip()
+    if not raw:
+        return
+    try:
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").strip().lower()
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            return
+        port = parsed.port or (443 if parsed.scheme == "https" else 80 if parsed.scheme == "http" else 0)
+    except ValueError:
+        return
+    if not port:
+        return
+    _EXPLICIT_ALLOWED_LOOPBACKS.add((ipaddress.ip_address("127.0.0.1"), port))
+    _EXPLICIT_ALLOWED_LOOPBACKS.add((ipaddress.ip_address("::1"), port))
+    _refresh_allowed_loopbacks()
 
 
 def _refresh_allowed_loopbacks() -> None:
@@ -44,7 +65,7 @@ def _refresh_allowed_loopbacks() -> None:
     could be momentarily empty during concurrent connects.
     """
     global _ALLOWED_LOOPBACKS
-    new_allowed = set(_DEFAULT_ALLOWED_LOOPBACKS)
+    new_allowed = set(_DEFAULT_ALLOWED_LOOPBACKS) | set(_EXPLICIT_ALLOWED_LOOPBACKS)
     # ONE_MAIL_SOCKS5_PROXY may relocate the overseas tunnel; allow its loopback
     # listener alongside the built-in defaults (1080/7897 are never revoked).
     socks_raw = os.environ.get("ONE_MAIL_SOCKS5_PROXY", "").strip()
@@ -99,6 +120,7 @@ _DOC_NET_V6 = ipaddress.ip_network("2001:db8::/32")
 _TEREDO_IETF_V6 = ipaddress.ip_network("2001::/23")
 
 _original_connect = socket.socket.connect
+_original_connect_ex = socket.socket.connect_ex
 
 
 class EgressBlockedError(OSError):
@@ -160,7 +182,7 @@ def _resolve_and_validate(host: str, port: int) -> list[tuple[int, tuple]]:
     return validated
 
 
-def _guarded_connect(self, address):
+def _prepare_connect_address(self, address):
     if (
         isinstance(address, tuple)
         and len(address) >= 2
@@ -174,22 +196,40 @@ def _guarded_connect(self, address):
             # validated numeric address so no post-check re-resolution exists.
             resolved = _resolve_and_validate(host, port)
             same_family = [sa for family, sa in resolved if family == self.family]
-            _original_connect(self, (same_family or [resolved[0][1]])[0])
-            return
-    _original_connect(self, address)
+            if not same_family:
+                raise OSError(errno.EAFNOSUPPORT, f"no resolved address matches socket family {self.family}")
+            return same_family[0]
+    return address
+
+
+def _guarded_connect(self, address):
+    target = _prepare_connect_address(self, address)
+    _original_connect(self, target)
+
+
+def _guarded_connect_ex(self, address):
+    try:
+        target = _prepare_connect_address(self, address)
+    except (EgressBlockedError, socket.gaierror):
+        raise
+    except OSError as exc:
+        return exc.errno or errno.EINVAL
+    return _original_connect_ex(self, target)
 
 
 def install_egress_guard() -> None:
     """Patch outbound TCP connects with connect-time policy enforcement."""
     _refresh_allowed_loopbacks()
-    if socket.socket.connect is not _original_connect:
-        return
-    socket.socket.connect = _guarded_connect
+    if socket.socket.connect is _original_connect:
+        socket.socket.connect = _guarded_connect
+    if socket.socket.connect_ex is _original_connect_ex:
+        socket.socket.connect_ex = _guarded_connect_ex
 
 
 def uninstall_egress_guard() -> None:
     """Restore the stock connect.  Intended for tests only."""
     socket.socket.connect = _original_connect
+    socket.socket.connect_ex = _original_connect_ex
 
 
 def iter_denied_targets() -> Iterable[str]:

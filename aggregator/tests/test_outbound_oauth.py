@@ -527,7 +527,7 @@ def test_send_outlook_smtp_org_provider_uses_common_tenant_token(monkeypatch):
     monkeypatch.setattr(oauth_send, "_send_smtp_xoauth",
                         lambda *args, **kw: captured.update(token_fn=args[3]))
     oauth_send.send_outlook_smtp(account, _payload(), None)
-    assert captured["token_fn"] is oauth_send.outlook_access_token
+    assert captured["token_fn"] is oauth_send.outlook_smtp_access_token
 
 
 def test_send_outbound_oauth_dispatches_msa(monkeypatch):

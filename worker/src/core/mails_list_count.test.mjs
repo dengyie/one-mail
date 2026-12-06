@@ -11,8 +11,8 @@ import { fileURLToPath } from "node:url";
 // 且跳过的计数是 null 而不是 0（0 会被读成「邮箱是空的」）。
 // 入口模块是 extensionless imports，node:test 载不动，沿用源码契约的锁法。
 
-const commonSrc = readFileSync(
-    fileURLToPath(new URL("../common.ts", import.meta.url)), "utf8"
+const listQuerySrc = readFileSync(
+    fileURLToPath(new URL("../core/list_query.ts", import.meta.url)), "utf8"
 );
 const mailsCrudSrc = readFileSync(
     fileURLToPath(new URL("../mails_api/mails_crud.ts", import.meta.url)), "utf8"
@@ -25,9 +25,9 @@ const userMailSrc = readFileSync(
 );
 
 test("handleMailListQuery short-circuits the count query on skipCount", () => {
-    const anchor = commonSrc.indexOf("// skipCount 让调用方（如后台轮询）跳过 COUNT(*)");
-    assert.notEqual(anchor, -1, "the skipCount branch must exist in common.ts");
-    const countBranch = commonSrc.slice(anchor, commonSrc.indexOf("export const commonParseMail"));
+    const anchor = listQuerySrc.indexOf("// skipCount 让调用方（如后台轮询）跳过 COUNT(*)");
+    assert.notEqual(anchor, -1, "the skipCount branch must exist in list_query.ts");
+    const countBranch = listQuerySrc.slice(anchor);
     assert.ok(countBranch.includes("options.skipCount"), "skipCount option must guard the count query");
     assert.ok(countBranch.includes("offset == 0"), "count still only ever runs for the first page");
     assert.ok(countBranch.includes("null"), "skipped count must be null, never a fabricated 0");

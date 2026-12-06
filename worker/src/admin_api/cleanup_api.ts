@@ -7,18 +7,12 @@ import { getJsonSetting, saveSetting } from '../utils';
 import { CleanupSettings, CustomSqlCleanup } from '../models';
 import i18n from '../i18n';
 import type { LocaleMessages } from '../i18n/type';
-
-// SQL validation error types
-type SqlValidationError = 'empty' | 'too_long' | 'not_delete' | 'multiple_statements' | 'has_comments';
-
-// Normalize SQL: trim and remove trailing semicolon
-const normalizeSql = (sql: string): string => {
-    let normalized = sql.trim();
-    if (normalized.endsWith(';')) {
-        normalized = normalized.slice(0, -1).trim();
-    }
-    return normalized;
-};
+import {
+    normalizeCustomSql as normalizeSql,
+    validateCustomSql,
+    type SqlValidationError,
+} from './cleanup_sql_policy.ts';
+export { validateCustomSql };
 
 // Get error message from error type
 const getValidationErrorMsg = (errorType: SqlValidationError, msgs: LocaleMessages): string => {
@@ -28,40 +22,11 @@ const getValidationErrorMsg = (errorType: SqlValidationError, msgs: LocaleMessag
         case 'not_delete': return msgs.SqlOnlyDeleteMsg;
         case 'multiple_statements': return msgs.SqlSingleStatementMsg;
         case 'has_comments': return msgs.SqlNoCommentsMsg;
+        default: {
+            const _never: never = errorType;
+            return _never;
+        }
     }
-};
-
-// Validate custom SQL cleanup statement
-export const validateCustomSql = (sql: string): { valid: boolean; errorType?: SqlValidationError } => {
-    if (!sql || !sql.trim()) {
-        return { valid: false, errorType: 'empty' };
-    }
-
-    const trimmedSql = normalizeSql(sql);
-
-    // Check SQL length (max 1000 characters)
-    if (trimmedSql.length > 1000) {
-        return { valid: false, errorType: 'too_long' };
-    }
-
-    const sqlUpper = trimmedSql.toUpperCase();
-
-    // Only allow DELETE statements
-    if (!sqlUpper.startsWith('DELETE ')) {
-        return { valid: false, errorType: 'not_delete' };
-    }
-
-    // Only allow single statement (no semicolons after trimming)
-    if (trimmedSql.includes(';')) {
-        return { valid: false, errorType: 'multiple_statements' };
-    }
-
-    // Forbid SQL comments
-    if (/--/.test(trimmedSql) || /\/\*/.test(trimmedSql)) {
-        return { valid: false, errorType: 'has_comments' };
-    }
-
-    return { valid: true };
 };
 
 // Execute custom SQL cleanup

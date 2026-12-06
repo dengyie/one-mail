@@ -142,13 +142,19 @@ const addressRegex = computed(() => {
     return /[^a-z0-9]/g;
 });
 
+const RANDOM_PREFIX_ADJECTIVES = ['amber', 'brisk', 'cedar', 'delta', 'ember', 'frost', 'grove', 'haven', 'ivory', 'jade', 'lumen', 'maple', 'nova', 'olive', 'pearl', 'quest', 'river', 'solar', 'terra', 'vivid']
+const RANDOM_PREFIX_NOUNS = ['beacon', 'breeze', 'canyon', 'cloud', 'comet', 'coral', 'crest', 'dawn', 'drift', 'falcon', 'field', 'flame', 'harbor', 'horizon', 'meadow', 'orbit', 'peak', 'pine', 'spark', 'trail']
+
 const generateNameLoading = ref(false);
 const generateName = async () => {
     try {
         generateNameLoading.value = true;
-        const { faker } = await import('https://esm.sh/@faker-js/faker');
-        emailName.value = faker.internet.email()
-            .split('@')[0]
+        const adj = RANDOM_PREFIX_ADJECTIVES[Math.floor(Math.random() * RANDOM_PREFIX_ADJECTIVES.length)];
+        const noun = RANDOM_PREFIX_NOUNS[Math.floor(Math.random() * RANDOM_PREFIX_NOUNS.length)];
+        const suffix = typeof crypto !== 'undefined' && crypto.getRandomValues
+            ? (crypto.getRandomValues(new Uint32Array(1))[0] % 9000 + 1000)
+            : Math.floor(1000 + Math.random() * 9000);
+        emailName.value = `${adj}.${noun}${suffix}`
             .replace(/\s+/g, '.')
             .replace(/\.{2,}/g, '.')
             .replace(addressRegex.value, '')

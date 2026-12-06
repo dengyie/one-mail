@@ -8,6 +8,11 @@ import './styles/workspace.css'
 import App from './App.vue'
 import router from './router'
 import i18n from './i18n'
+import { registerLocaleGetter, registerLoginRedirect } from './api'
+
+registerLocaleGetter(() => i18n.global.locale.value)
+registerLoginRedirect((target) => router.push(target))
+
 const head = createHead()
 const app = createApp(App)
 app.use(i18n)

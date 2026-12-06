@@ -82,10 +82,12 @@ def render_migration(migration_sql: str, existing_columns: set[str]) -> str:
             definition = match.group("definition").strip()
             missing.append(f"ALTER TABLE emails ADD COLUMN {name} {definition};")
 
-    # Remove every canonical ADD COLUMN from the body. The remaining UPDATEs,
-    # CREATE TABLE IF NOT EXISTS and CREATE INDEX IF NOT EXISTS statements are
-    # safe to replay and repair a migration that previously stopped mid-flight.
+    # Remove every canonical ADD COLUMN from the body. Only emit the three
+    # full-table-scan UPDATE backfills when at least one column was missing
+    # (otherwise every deploy rescans the entire emails table).
     body = ALTER_RE.sub("", migration_sql).lstrip()
+    if not missing:
+        body = re.sub(r"(?ms)^\s*UPDATE\s+emails\b.*?;[ \t]*\n?", "", body).lstrip()
     rendered = "\n".join(missing)
     if rendered:
         rendered += "\n\n"

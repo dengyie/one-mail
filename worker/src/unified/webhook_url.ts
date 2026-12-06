@@ -12,23 +12,32 @@ const isPrivateIpv4 = (host: string): boolean => {
         const parts = [m[1], m[2], m[3], m[4]].map(Number);
         if (parts.some(p => p > 255)) return false; // 非法 IP，不当私有处理
         const [a, b, ,] = parts;
-        return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+        return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
+            || (a === 100 && b >= 64 && b <= 127)
+            || (a === 172 && b >= 16 && b <= 31)
+            || (a === 192 && b === 168)
+            || (a === 198 && (b === 18 || b === 19));
     }
     if (/^\d+$/.test(host)) {
         // 纯十进制整数（8.8.8.8 不打这里，只有无点整数才会）
         const n = Number(host);
         if (!Number.isFinite(n) || n < 0 || n > 4294967295) return false;
         const b3 = (n >>> 24) & 0xff;
-        return b3 === 0 || b3 === 10 || b3 === 127 || (b3 === 169 && ((n >>> 16) & 0xff) === 254) || (b3 === 172 && (((n >>> 16) & 0xff) >= 16 && ((n >>> 16) & 0xff) <= 31)) || (b3 === 192 && ((n >>> 16) & 0xff) === 168);
+        const b2 = (n >>> 16) & 0xff;
+        return b3 === 0 || b3 === 10 || b3 === 127 || (b3 === 169 && b2 === 254)
+            || (b3 === 100 && b2 >= 64 && b2 <= 127)
+            || (b3 === 172 && b2 >= 16 && b2 <= 31)
+            || (b3 === 192 && b2 === 168)
+            || (b3 === 198 && (b2 === 18 || b2 === 19));
     }
     return false;
 };
 
 const isPrivateIpv6 = (host: string): boolean => {
-    // 去方括号（u.host 对 IPv6 返回带方括号形式）
+    if (!host.includes(":")) return false;
     const h = host.replace(/^\[|\]$/g, "").toLowerCase();
-    return h === "::1" || h === "::" || h.startsWith("fc") || h.startsWith("fd")
-        || h.startsWith("fe80:") || h.startsWith("fe90:") || h.startsWith("fea0:") || h.startsWith("feb0:");
+    return h === "::1" || h === "::" || /^f[cd][0-9a-f]{2}:/.test(h)
+        || /^fe[89ab][0-9a-f]:/.test(h);
 };
 
 export const isSafeWebhookUrl = (urlStr: string): boolean => {
@@ -42,7 +51,7 @@ export const isSafeWebhookUrl = (urlStr: string): boolean => {
     if (host.endsWith(".local")) return false;
     if (host.endsWith(".localhost")) return false;
     if (isPrivateIpv4(host)) return false;
-    if (isPrivateIpv6(u.host)) return false;   // IPv6 在 u.host 带方括号
+    if (isPrivateIpv6(host)) return false;   // hostname never carries :port
     // I7d SSRF 加固：IPv4-mapped IPv6（::ffff:a.b.c.d）与已弃用的 IPv4-compatible IPv6
     // （::a.b.c.d）内嵌的 IPv4 若为私有地址，同样拒绝——new URL().hostname 会把 dotted-quad
     // 规范化为十六进制组（http://[::ffff:127.0.0.1] → hostname "[::ffff:7f00:1]"），
@@ -65,7 +74,11 @@ export const isSafeWebhookUrl = (urlStr: string): boolean => {
     const ipv4Candidate = host.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/);
     if (ipv4Candidate) {
         const [a, b, ,] = ipv4Candidate.slice(1).map(Number);
-        if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+        if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
+            || (a === 100 && b >= 64 && b <= 127)
+            || (a === 172 && b >= 16 && b <= 31)
+            || (a === 192 && b === 168)
+            || (a === 198 && (b === 18 || b === 19))) {
             return false;
         }
     }

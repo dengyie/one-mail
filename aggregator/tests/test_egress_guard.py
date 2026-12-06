@@ -224,3 +224,46 @@ def test_install_is_idempotent():
     finally:
         uninstall_egress_guard()
     assert socket.socket.connect is _original_connect
+
+
+def test_connect_ex_enforces_egress_policy(guarded):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        with pytest.raises(EgressBlockedError):
+            s.connect_ex(("127.0.0.1", 9998))
+    finally:
+        s.close()
+
+
+def test_allow_loopback_target_permits_local_http_server(guarded):
+    import http.server
+    import threading
+    import urllib.request
+    import one_mail_agg.egress_guard as eg
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}"
+    try:
+        with pytest.raises(EgressBlockedError):
+            _connect("127.0.0.1", port)
+        eg.allow_loopback_target(url)
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            assert resp.status == 200 and resp.read() == b"ok"
+    finally:
+        eg._EXPLICIT_ALLOWED_LOOPBACKS.clear()
+        eg._refresh_allowed_loopbacks()
+        server.shutdown()
+        server.server_close()

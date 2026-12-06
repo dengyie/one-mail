@@ -1,3 +1,5 @@
+import { unwrapD1 } from "./d1_quota.ts";
+
 /**
  * Schema owner for `gmail_reroute_idempotency`.
  *
@@ -37,14 +39,15 @@ export const GMAIL_REROUTE_IDEMPOTENCY_SCHEMA =
 const GMAIL_REROUTE_IDEMPOTENCY_READY = new WeakMap<D1Database, Promise<void>>();
 
 export const ensureGmailRerouteIdempotencyTable = (db: D1Database): Promise<void> => {
-    const ready = GMAIL_REROUTE_IDEMPOTENCY_READY.get(db);
+    const keyDb = unwrapD1(db);
+    const ready = GMAIL_REROUTE_IDEMPOTENCY_READY.get(keyDb);
     if (ready) return ready;
     const pending = db.prepare(GMAIL_REROUTE_IDEMPOTENCY_SCHEMA).run()
         .then(() => undefined)
         .catch((error) => {
-            GMAIL_REROUTE_IDEMPOTENCY_READY.delete(db);
+            GMAIL_REROUTE_IDEMPOTENCY_READY.delete(keyDb);
             throw error;
         });
-    GMAIL_REROUTE_IDEMPOTENCY_READY.set(db, pending);
+    GMAIL_REROUTE_IDEMPOTENCY_READY.set(keyDb, pending);
     return pending;
 };

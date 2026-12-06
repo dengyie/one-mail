@@ -2,7 +2,7 @@ import logging
 import sys
 
 from .config import load_config
-from .egress_guard import install_egress_guard
+from .egress_guard import allow_loopback_target, install_egress_guard
 from .outbound_jobs import process_outbound_jobs, OutboundBatchError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -13,6 +13,7 @@ def main() -> int:
     install_egress_guard()
     config_path = sys.argv[1] if len(sys.argv) > 1 else "./config.json"
     config = load_config(config_path)
+    allow_loopback_target(config.attachment_storage_url)
     try:
         result = process_outbound_jobs(config)
     except OutboundBatchError as e:

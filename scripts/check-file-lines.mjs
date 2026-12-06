@@ -25,7 +25,8 @@ const FRONTEND_LIMIT = 500;
 
 const IGNORED_DIRS = new Set([
     ".git", ".turbo", ".venv", ".vite", ".wrangler", "__pycache__", "build",
-    "coverage", "dist", "node_modules", "playwright-report", "test-results",
+    "coverage", "dist", "node_modules", "pkg", "playwright-report", "target",
+    "test-results",
 ]);
 const SKIPPED_FILES = new Set(["package-lock.json", "pnpm-lock.yaml"]);
 const CODE_EXTENSIONS = new Set([
@@ -35,22 +36,7 @@ const CODE_EXTENSIONS = new Set([
 const EXEMPT_PREFIXES = ["frontend/src/i18n/"];
 
 // path -> maximum allowed lines (frozen at the size when the gate landed).
-const FROZEN_OVERSIZED = new Map([
-    ["frontend/src/views/UnifiedInbox.vue", 1284],
-    ["worker/src/common.ts", 1075],
-    ["worker/src/unified/federation.test.mjs", 978],
-    ["worker/src/mails_api/send_mail_api.ts", 961],
-    ["frontend/src/views/DomainMailbox.vue", 842],
-    ["worker/src/unified/federation.ts", 813],
-    ["worker/src/core/d1_quota.test.mjs", 786],
-    ["frontend/src/components/MailBox.vue", 775],
-    ["worker/src/unified/mutation_jobs.ts", 774],
-    ["worker/src/user_api/mail_accounts.ts", 710],
-    ["worker/src/mails_api/send_mail_limit_utils.ts", 628],
-    ["frontend/src/views/admin/Account.vue", 594],
-    ["frontend/src/views/user/UserMailAccounts.vue", 583],
-    ["frontend/src/components/SendBox.vue", 518],
-]);
+const FROZEN_OVERSIZED = new Map();
 
 function countLines(filename) {
     const source = readFileSync(filename, "utf8");

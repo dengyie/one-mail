@@ -48,6 +48,8 @@ class AttachmentBodyLengthError extends Error {
     }
 }
 
+export { AttachmentTooLargeError, AttachmentBodyLengthError };
+
 type AttachmentUploadBody = {
     stream: ReadableStream<Uint8Array> | Uint8Array;
     size: () => number;
@@ -55,11 +57,18 @@ type AttachmentUploadBody = {
     failure: () => Error | null;
 };
 
-const bodyStream = (c: Context<HonoCustomType>): AttachmentUploadBody | Response => {
+export const bodyStream = (
+    c: Context<HonoCustomType>,
+    maxBytes: number = MAX_ATTACHMENT_BYTES,
+): AttachmentUploadBody | Response => {
     const contentLength = c.req.raw.headers.get("content-length");
     if (contentLength === null) return c.json({ error: "content-length required" }, 411);
-    const declared = Number(contentLength);
-    if (!Number.isSafeInteger(declared) || declared < 0 || declared > MAX_ATTACHMENT_BYTES) {
+    const trimmedLength = contentLength.trim();
+    if (!/^\d+$/.test(trimmedLength)) {
+        return c.json({ error: "invalid content-length" }, 400);
+    }
+    const declared = Number(trimmedLength);
+    if (!Number.isSafeInteger(declared) || declared > maxBytes) {
         return c.json({ error: "attachment too large" }, 413);
     }
     const source = c.req.raw.body;
@@ -101,7 +110,7 @@ const bodyStream = (c: Context<HonoCustomType>): AttachmentUploadBody | Response
                     controller.error(streamFailure);
                     return;
                 }
-                if (total > MAX_ATTACHMENT_BYTES) {
+                if (total > maxBytes) {
                     await reader.cancel().catch(() => undefined);
                     release();
                     streamFailure = new AttachmentTooLargeError();
@@ -133,6 +142,13 @@ export const uploadAttachment = async (c: Context<HonoCustomType>) => {
     }
     const body = bodyStream(c);
     if (body instanceof Response) return body;
+    const preFailure = body.failure();
+    if (preFailure instanceof AttachmentBodyLengthError) {
+        return c.json({ error: "content-length mismatch" }, 400);
+    }
+    if (preFailure instanceof AttachmentTooLargeError) {
+        return c.json({ error: "attachment too large" }, 413);
+    }
     const key = await attachmentKey(accountId, emailId, attachmentId);
     // Register cleanup before writing the object. If storage succeeds but D1 is
     // unavailable, the object is still durably discoverable by retention GC.

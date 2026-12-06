@@ -8,9 +8,9 @@
  * successful login.
  */
 const SCHEME = "pbkdf2-sha256-v2";
-const CURRENT_ITERATIONS = 120_000;
+const CURRENT_ITERATIONS = 100_000;
 const MIN_ITERATIONS = 10_000;
-const MAX_ITERATIONS = 1_000_000;
+const MAX_ITERATIONS = 100_000;
 const SALT_BYTES = 16;
 const DERIVED_KEY_BITS = 256;
 const encoder = new TextEncoder();
@@ -128,7 +128,8 @@ export const verifyPassword = async (
     password: string,
     stored: string,
 ): Promise<PasswordVerification> => {
-    if (typeof password !== "string" || typeof stored !== "string") {
+    if (typeof password !== "string" || typeof stored !== "string"
+        || password.length === 0 || stored.length === 0) {
         return { valid: false, needsRehash: false };
     }
 

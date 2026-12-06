@@ -89,6 +89,8 @@ def _upload(config: Config, rows: list[dict], *, kind: str, max_retries: int,
                         break
                     error = requests.HTTPError(f"HTTP {response.status_code}", response=response)
                     last = error
+                    if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+                        break
                 except Exception as exc:
                     # Retain the cause without including its potentially sensitive
                     # text in the printable batch summary.
@@ -122,7 +124,7 @@ def _upload_attachment_payloads(destination: WorkerDestination, rows: list[dict]
     """Persist binary parts before acknowledging the corresponding email batch."""
     prepared = []
     for original in rows:
-        row = copy.deepcopy(original)
+        row = dict(original)
         has_payloads = "_attachment_payloads" in row
         payloads = row.pop("_attachment_payloads", []) or []
         if not has_payloads:
@@ -171,6 +173,8 @@ def _upload_attachment_payloads(destination: WorkerDestination, rows: list[dict]
                         break
                     last_error = requests.HTTPError(
                         f"attachment upload failed: HTTP {response.status_code}", response=response)
+                    if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+                        break
                     if attempt < max_retries - 1:
                         time.sleep(min(2 ** attempt, 10))
                 except Exception as error:

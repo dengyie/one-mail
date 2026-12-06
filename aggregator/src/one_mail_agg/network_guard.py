@@ -8,6 +8,7 @@ link-local, metadata-adjacent, reserved, multicast, etc.).
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from typing import Iterable
 
@@ -23,8 +24,34 @@ class UnsafeMailTargetError(ValueError):
 # as syntactically safe keeps unit tests deterministic; actual connections still
 # fail normally if someone configures them in production.
 _RESERVED_TEST_SUFFIXES = (".example", ".example.com", ".test", ".invalid")
+_INTERNAL_HOST_SUFFIXES = (
+    ".localhost", ".local", ".internal", ".localdomain", ".lan",
+    ".home", ".home.arpa", ".corp", ".intranet", ".arpa", ".localnet",
+)
+_REBIND_DOTTED_V4_RE = re.compile(r"(?<![0-9a-z])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9a-z])")
+_REBIND_DASHED_V4_RE = re.compile(r"(?<![0-9a-z])(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})(?![0-9a-z])")
+_STANDARD_MAIL_PORTS = frozenset({25, 110, 143, 465, 587, 993, 995, 2525})
+_ALT_NUM_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$")
 _DOC_NET_V6 = ipaddress.ip_network("2001:db8::/32")
 _TEREDO_IETF_V6 = ipaddress.ip_network("2001::/23")
+
+
+def _has_unsafe_hostname_shape(normalized: str) -> bool:
+    if "." not in normalized:
+        return True
+    if any(normalized == suffix.lstrip(".") or normalized.endswith(suffix) for suffix in _INTERNAL_HOST_SUFFIXES):
+        return True
+    labels = normalized.split(".")
+    if all(_ALT_NUM_LABEL_RE.fullmatch(label) for label in labels if label):
+        return True
+    for pattern in (_REBIND_DOTTED_V4_RE, _REBIND_DASHED_V4_RE):
+        for match in pattern.finditer(normalized):
+            octets = [int(group) for group in match.groups()]
+            if all(0 <= octet <= 255 for octet in octets):
+                candidate = ipaddress.ip_address(".".join(str(o) for o in octets))
+                if not _is_public_ip(candidate):
+                    return True
+    return False
 
 
 def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
@@ -94,7 +121,22 @@ def assert_public_mail_host(host: str, port: int, proxy_policy: str = "auto") ->
     if _is_reserved_test_name(normalized):
         return
 
+    if _has_unsafe_hostname_shape(normalized):
+        raise UnsafeMailTargetError("mail target hostname is unsafe or non-public")
+
     if should_use_proxy(normalized, proxy_policy):
+        if not is_overseas_imap_host(normalized) and not is_overseas_smtp_host(normalized):
+            if port not in _STANDARD_MAIL_PORTS:
+                raise UnsafeMailTargetError(f"mail target port {port} is not allowed via proxy")
+            try:
+                for ip in _resolved_ips(normalized, port):
+                    if not _is_public_ip(ip):
+                        raise UnsafeMailTargetError(f"mail target resolved to non-public address {ip}")
+            except UnsafeMailTargetError as exc:
+                # 仅在本地无法解析该外部域名时放行标准邮件端口由代理侧解析；
+                # 若本地 DNS 可解析却命中内网地址则直接拒绝。
+                if not isinstance(exc.__cause__, socket.gaierror):
+                    raise
         return
 
     for ip in _resolved_ips(normalized, port):

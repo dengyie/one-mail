@@ -66,12 +66,16 @@ class SimpleMailbox:
         self._flags: dict[int, set[str]] = {}
         self._cache = MessageCache(max_size=settings.imap_cache_size)
         self._uid_index_built = False
+        if hasattr(self._flag_store, "get_or_create_uidvalidity"):
+            self._uid_validity = self._flag_store.get_or_create_uidvalidity(address, name)
+        else:
+            self._uid_validity = _UID_VALIDITY
 
     def getFlags(self):
         return [r"\Seen", r"\Answered", r"\Flagged", r"\Deleted", r"\Draft"]
 
     def getUIDValidity(self):
-        return _UID_VALIDITY
+        return self._uid_validity
 
     def getMessageCount(self):
         return self._message_count

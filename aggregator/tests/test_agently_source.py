@@ -126,23 +126,21 @@ def test_rejected_refresh_is_auth_error(monkeypatch):
         agently_access_token({"refresh_token": "BAD"})
 
 
-def test_token_exchange_retries_transport_jitter(monkeypatch):
-    """A lost/timeout token POST must be retried once, NOT classified as a dead
-    refresh_token — otherwise a proxy hiccup would demand manual re-auth."""
+def test_token_exchange_does_not_retry_transport_jitter(monkeypatch):
+    """Single-use refresh_token POST must NEVER retry an ambiguous ReadTimeout
+    (a server-side rotation with lost response would burn the RT on retry)."""
     import one_mail_agg.agently_source as gas
     import requests as _requests
     calls = {"n": 0}
 
     def flaky_post(*a, **k):
         calls["n"] += 1
-        if calls["n"] == 1:
-            raise _requests.exceptions.ReadTimeout("proxy stall")
-        return _FakeResp({"access_token": "AT-2"})
+        raise _requests.exceptions.ReadTimeout("proxy stall")
 
     monkeypatch.setattr(gas.requests, "post", flaky_post)
-    token = agently_access_token({"refresh_token": "RT", "client_id": "cli_x"})
-    assert token == "AT-2"
-    assert calls["n"] == 2
+    with pytest.raises(_requests.exceptions.ReadTimeout):
+        agently_access_token({"refresh_token": "RT", "client_id": "cli_x"})
+    assert calls["n"] == 1
 
 
 def test_agently_auth_error_classified_as_auth():

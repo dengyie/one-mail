@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { useScopedI18n } from '@/i18n/app'
@@ -39,6 +39,14 @@ const signupTurnstileRef = ref(null)
 
 const verifyCodeExpire = ref(0)
 const verifyCodeTimeout = ref(0)
+let verifyIntervalId = null
+
+onBeforeUnmount(() => {
+  if (verifyIntervalId !== null) {
+    clearInterval(verifyIntervalId)
+    verifyIntervalId = null
+  }
+})
 
 const getVerifyCodeTimeout = () => {
   if (!verifyCodeExpire.value || verifyCodeExpire.value < Date.now()) return 0
@@ -66,10 +74,14 @@ const sendVerificationCode = async () => {
     if (res && res.expirationTtl) {
       message.success(t('verifyCodeSent', { timeout: res.expirationTtl }))
       verifyCodeExpire.value = Date.now() + res.expirationTtl * 1000
-      const intervalId = setInterval(() => {
+      if (verifyIntervalId !== null) {
+        clearInterval(verifyIntervalId)
+      }
+      verifyIntervalId = setInterval(() => {
         verifyCodeTimeout.value = getVerifyCodeTimeout()
         if (verifyCodeTimeout.value <= 0) {
-          clearInterval(intervalId)
+          clearInterval(verifyIntervalId)
+          verifyIntervalId = null
           verifyCodeTimeout.value = 0
         }
       }, 1000)

@@ -11,7 +11,7 @@ test("buildEmailFilters with no params returns 1=1", () => {
 
 test("buildEmailFilters combines source/unread/q", () => {
   const f = buildEmailFilters({ source: "imap_qq", unread: "1", q: "验证码" });
-  assert.equal(f.where, "1=1 AND source = ? AND is_read = 0 AND (subject LIKE ? OR from_addr LIKE ? OR text_body LIKE ? OR alias_addr LIKE ? OR delivered_to LIKE ?)");
+  assert.equal(f.where, "1=1 AND source = ? AND is_read = 0 AND (subject LIKE ? ESCAPE '\\' OR from_addr LIKE ? ESCAPE '\\' OR text_body LIKE ? ESCAPE '\\' OR alias_addr LIKE ? ESCAPE '\\' OR delivered_to LIKE ? ESCAPE '\\')");
   assert.deepEqual(f.params, ["imap_qq", "%验证码%", "%验证码%", "%验证码%", "%验证码%", "%验证码%"]);
 });
 

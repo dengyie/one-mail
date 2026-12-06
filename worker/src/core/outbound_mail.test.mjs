@@ -8,9 +8,11 @@ import {
   isOutboundProvider,
   isOutboundStatus,
   forceGmailReplyRoute,
+  outboundProviderSupportsAttachments,
   outboundReplay,
   providerForAccountSource,
   replayStatus,
+  validateAttachmentRefs,
   validateOutboundPayload,
 } from "./outbound_mail.ts";
 
@@ -340,4 +342,65 @@ test("providerForAccountSource maps known sources and rejects unknown", () => {
   assert.equal(providerForAccountSource("smtp"), null);
   assert.equal(providerForAccountSource(undefined), null);
   assert.equal(providerForAccountSource(7), null);
+});
+
+const attachmentUuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+test("validateOutboundPayload accepts up to ten attachment references", () => {
+  const attachments = Array.from({ length: 10 }, (_, i) => ({ id: attachmentUuid(i) }));
+  const result = validateOutboundPayload({ ...validPayload, attachments });
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.deepEqual(result.value.attachments, attachments);
+  }
+});
+
+test("validateOutboundPayload rejects more than ten attachment references", () => {
+  const attachments = Array.from({ length: 11 }, (_, i) => ({ id: attachmentUuid(i) }));
+  const result = validateOutboundPayload({ ...validPayload, attachments });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.match(result.reason, /at most 10/);
+  }
+});
+
+test("validateOutboundPayload rejects malformed attachment shapes", () => {
+  assert.equal(validateOutboundPayload({ ...validPayload, attachments: "nope" }).ok, false);
+  assert.equal(validateOutboundPayload({ ...validPayload, attachments: [null] }).ok, false);
+  assert.equal(validateOutboundPayload({ ...validPayload, attachments: [{ id: "not-a-uuid" }] }).ok, false);
+  // Client-supplied metadata/key fields are ignored; the id is the contract.
+  assert.equal(validateOutboundPayload({
+    ...validPayload,
+    attachments: [{ id: attachmentUuid(1), storage_key: "unified/attacker" }],
+  }).ok, true);
+  assert.equal(validateAttachmentRefs(undefined).ok, true);
+  assert.equal(validateAttachmentRefs([{ id: attachmentUuid(1) }, { id: attachmentUuid(1) }]).ok, false);
+});
+
+test("computeOutboundRequestHash includes attachment ids and is order-independent", async () => {
+  const a = attachmentUuid(1);
+  const b = attachmentUuid(2);
+  const plain = await computeOutboundRequestHash({ account_id: "acct-1", payload: validPayload });
+  const one = await computeOutboundRequestHash({
+    account_id: "acct-1",
+    payload: { ...validPayload, attachments: [{ id: a }] },
+  });
+  const forward = await computeOutboundRequestHash({
+    account_id: "acct-1",
+    payload: { ...validPayload, attachments: [{ id: a }, { id: b }] },
+  });
+  const reversed = await computeOutboundRequestHash({
+    account_id: "acct-1",
+    payload: { ...validPayload, attachments: [{ id: b }, { id: a }] },
+  });
+  assert.notEqual(one, plain);
+  assert.equal(forward, reversed);
+});
+
+test("graph_outlook and agently cannot send attachments yet", () => {
+  assert.equal(outboundProviderSupportsAttachments("graph_outlook"), false);
+  assert.equal(outboundProviderSupportsAttachments("agently"), false);
+  for (const provider of ["imap_qq", "imap_163", "imap_gmail", "imap_outlook", "imap_custom", null]) {
+    assert.equal(outboundProviderSupportsAttachments(provider), true, String(provider));
+  }
 });

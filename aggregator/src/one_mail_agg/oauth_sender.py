@@ -11,16 +11,24 @@ process-outbound layer to map to report statuses.
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import re
 import time
+import uuid
 from datetime import datetime
 
 import requests
 
 from .config import AccountConfig
 from .graph_source import graph_access_token, GRAPH_IMMUTABLE_PREFER
-from .oauth import gmail_access_token, msa_smtp_access_token, normalize_provider, outlook_access_token
+from .oauth import (
+    gmail_access_token,
+    msa_smtp_access_token,
+    normalize_provider,
+    outlook_access_token,
+    outlook_smtp_access_token,
+)
 from .smtp_sender import (
     OutboundIdentityError,
     OutboundOutcomeUnknown,
@@ -29,63 +37,37 @@ from .smtp_sender import (
     ReconcileError,
     build_outbound_mime,
     connect_smtp,
+    connect_smtp as _STOCK_CONNECT_SMTP,
     reconcile_sent_folder,
 )
-from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from_config
+from .token_store import (
+    acquire_redemption_lock,
+    make_rotated_callback,
+    redemption_lock,
+    refresh_rt_from_config,
+)
 
 log = logging.getLogger("one-mail-agg")
 
 # Gmail supports XOAUTH2 on port 587 (STARTTLS required). Port 465 is not
 # supported for XOAUTH2 by Gmail.
+from .oauth_send_helpers import (
+    _GMAIL_THREAD_RE,
+    _MESSAGE_ID_RE,
+    _SCOPE_READ,
+    _SCOPE_READWRITE,
+    _SCOPE_SEND,
+    _decode_xoauth2_challenge,
+    _graph_scope_allows_send,
+    _rfc822msgid_query,
+    _scope_token,
+    build_gmail_multipart_body,
+    gmail_send_body,
+    gmail_thread_id,
+)
+
 _GMAIL_SMTP = ("smtp.gmail.com", 587, False)
 _OUTLOOK_SMTP = ("smtp-mail.outlook.com", 587, False)
-
-_SCOPE_SEND = "mail.send"
-_SCOPE_READ = "mail.read"
-_SCOPE_READWRITE = "mail.readwrite"
-
-
-def _scope_token(scope: str) -> str:
-    return scope.strip().lower().rstrip("/")
-
-
-def _graph_scope_allows_send(oauth: dict) -> bool:
-    """Fail early only when the stored scope explicitly proves read-only access.
-
-    Older cards may omit scope entirely, and .default app scopes don't expose
-    individual delegated permissions. Those cases are allowed to attempt the
-    send and let Graph make the authoritative decision.
-    """
-    raw = str(oauth.get("scope") or "").strip()
-    if not raw:
-        return True
-    tokens = {_scope_token(token) for token in raw.split() if token.strip()}
-    # Any write-capable scope implies send permission.
-    if any(token == _SCOPE_READWRITE or token.endswith(f"/{_SCOPE_READWRITE}") for token in tokens):
-        return True
-    if any(token == _SCOPE_SEND or token.endswith(f"/{_SCOPE_SEND}") for token in tokens):
-        return True
-    # mail.read and nothing else is explicitly read-only.
-    if any(token == _SCOPE_READ or token.endswith(f"/{_SCOPE_READ}") for token in tokens):
-        return False
-    return True
-
-
-def _decode_xoauth2_challenge(resp) -> str:
-    """Decode the base64 JSON error payload some servers send with 334.
-
-    A successful 334 carries an empty challenge (the client answers with an
-    empty line). A non-empty one is the provider's error document, e.g.
-    ``{"status":"401"}`` for an expired or under-scoped token.
-    """
-    raw = resp if isinstance(resp, bytes) else str(resp or "").encode()
-    raw = raw.strip()
-    if not raw:
-        return ""
-    try:
-        return base64.b64decode(raw, validate=True).decode("utf-8", errors="replace")
-    except Exception:
-        return raw.decode("utf-8", errors="replace")
 
 
 def _xoauth2_auth(client, username: str, access_token: str) -> None:
@@ -133,7 +115,10 @@ def _send_smtp_xoauth(
     `access_token` lets a Gmail reply that already refreshed a token for the
     API lookup reuse it, instead of exchanging the refresh token a second time.
     """
-    host, port, use_ssl = _GMAIL_SMTP if provider_label == "gmail" else _OUTLOOK_SMTP
+    host, port, use_ssl = account.resolve_smtp_endpoint()
+    if not host:
+        host, port, use_ssl = _GMAIL_SMTP if provider_label == "gmail" else _OUTLOOK_SMTP
+    policy = getattr(account, "proxy_policy", "auto")
     if access_token is None:
         if not account.oauth:
             raise OutboundIdentityError(f"{provider_label} account {account.id} has no OAuth config")
@@ -142,14 +127,16 @@ def _send_smtp_xoauth(
             config if (config is not None and (config.config_path or account.user_managed)) else None,
             account,
         )
-        with redemption_lock():
+        with acquire_redemption_lock(redemption_lock, account.id):
             refresh_rt_from_config(config, account)
             access_token = token_fn(account.oauth or {}, on_rotated)
 
     msg = build_outbound_mime(payload)
     client = None
     try:
-        client = connect_smtp(host, port, use_ssl)
+        client = (connect_smtp(host, port, use_ssl, proxy_policy=policy)
+                  if connect_smtp is _STOCK_CONNECT_SMTP
+                  else connect_smtp(host, port, use_ssl))
         _xoauth2_auth(client, account.username, access_token)
         failures = client.send_message(msg, account.username, payload.get("to_addr") or "")
         if failures:
@@ -177,47 +164,9 @@ def _send_smtp_xoauth(
 
 
 _GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+_GMAIL_UPLOAD_SEND_URL = "https://www.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=multipart"
 _GMAIL_LIST_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
-
-
-_GMAIL_THREAD_RE = re.compile(r"^[0-9a-f]{1,16}$")
-# One RFC822 Message-ID token. Quotes and whitespace would escape the Gmail q=.
-_MESSAGE_ID_RE = re.compile(r"^<?[^<>\s\"']+@[^<>\s\"']+>?$")
-
-
-def gmail_thread_id(payload: dict) -> str | None:
-    """Gmail API threadId is unpadded lowercase hex, not a decimal or Message-ID.
-
-    Conversion from X-GM-THRID happens once at the IMAP boundary. Do not convert
-    again here: a decimal string is not an API id. A value that is only digits
-    and longer than 16 characters cannot be a 64-bit hex id.
-    """
-    raw = payload.get("provider_thread_id")
-    if isinstance(raw, bool) or raw is None:
-        return None
-    text = str(raw).strip().lower()
-    if text.isdigit() and len(text) > 16:
-        return None
-    if not _GMAIL_THREAD_RE.fullmatch(text):
-        return None
-    return text
-
-
-def gmail_send_body(payload: dict, mime: bytes | None = None) -> dict:
-    """JSON body for users.messages.send.
-
-    `raw` is base64url of the RFC822 message (no padding). `threadId` is set
-    only when the caller already resolved a Gmail thread; omitting it starts a
-    new conversation, which is what non-reply sends want.
-    """
-    raw = mime if mime is not None else build_outbound_mime(payload).as_bytes()
-    body: dict = {
-        "raw": base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="),
-    }
-    thread_id = gmail_thread_id(payload)
-    if thread_id:
-        body["threadId"] = thread_id
-    return body
+_GMAIL_MULTIPART_THRESHOLD_BYTES = 5 * 1024 * 1024
 
 
 def _gmail_access(account: AccountConfig, config) -> str:
@@ -227,24 +176,9 @@ def _gmail_access(account: AccountConfig, config) -> str:
         config if (config is not None and (config.config_path or account.user_managed)) else None,
         account,
     )
-    with redemption_lock():
+    with acquire_redemption_lock(redemption_lock, account.id):
         refresh_rt_from_config(config, account)
         return gmail_access_token(account.oauth or {}, on_rotated)
-
-
-def _rfc822msgid_query(message_id: str) -> str | None:
-    """One Message-ID, double-quoted, with no characters that escape Gmail q=.
-
-    An internal quote, space, or extra token is rejected rather than interpolated.
-    """
-    text = message_id.strip()
-    if not text or not _MESSAGE_ID_RE.fullmatch(text):
-        return None
-    if not (text.startswith("<") and text.endswith(">")):
-        text = f"<{text.strip('<>')}>"
-    if not _MESSAGE_ID_RE.fullmatch(text):
-        return None
-    return f'rfc822msgid:"{text}"'
 
 
 def lookup_gmail_thread_id(access_token: str, message_id: str) -> str | None:
@@ -303,15 +237,30 @@ def send_gmail_api(account: AccountConfig, payload: dict, config, access_token: 
     failure, so it is classified as unsupported rather than retried forever.
     """
     try:
-        response = requests.post(
-            _GMAIL_SEND_URL,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-            },
-            json=gmail_send_body(payload),
-            timeout=30,
-        )
+        mime_bytes = build_outbound_mime(payload).as_bytes()
+        thread_id = gmail_thread_id(payload)
+        use_multipart = bool(payload.get("_attachment_blobs")) or len(mime_bytes) > _GMAIL_MULTIPART_THRESHOLD_BYTES
+        if use_multipart:
+            content_type, multipart_body = build_gmail_multipart_body(thread_id, mime_bytes)
+            response = requests.post(
+                _GMAIL_UPLOAD_SEND_URL,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": content_type,
+                },
+                data=multipart_body,
+                timeout=30,
+            )
+        else:
+            response = requests.post(
+                _GMAIL_SEND_URL,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                },
+                json=gmail_send_body(payload, mime=mime_bytes),
+                timeout=30,
+            )
         response.raise_for_status()
     except requests.HTTPError as error:
         status = error.response.status_code if error.response is not None else 0
@@ -382,7 +331,7 @@ def send_outlook_smtp(account: AccountConfig, payload: dict, config) -> str | No
     if provider == "msa" or (provider is None and source in ("msa", "imap_outlook")):
         token_fn = msa_smtp_access_token
     else:
-        token_fn = outlook_access_token
+        token_fn = outlook_smtp_access_token
     return _send_smtp_xoauth(account, payload, config, token_fn, "outlook")
 
 
@@ -398,11 +347,16 @@ def send_graph(account: AccountConfig, payload: dict, config) -> str | None:
     """
     if not account.oauth:
         raise OutboundIdentityError(f"Graph account {account.id} has no OAuth config")
+    # Defense-in-depth: the Worker refuses attachment jobs for Graph accounts,
+    # and execute_outbound blocks before hydration. Never silently drop bytes.
+    if payload.get("attachments") or payload.get("_attachment_blobs"):
+        raise OutboundUnsupported(
+            f"Microsoft Graph send does not support attachments for {account.id}")
     if not _graph_scope_allows_send(account.oauth):
         raise OutboundUnsupported(
             "Microsoft Graph account has a read-only scope; "
             "reconnect it with Mail.ReadWrite or Mail.Send to send mail")
-    with redemption_lock():
+    with acquire_redemption_lock(redemption_lock, account.id):
         refresh_rt_from_config(config, account)
         access_token = graph_access_token(
             account.oauth,
@@ -481,7 +435,8 @@ def reconcile_graph_sent(
     failures.
     """
     subject = str(payload.get("subject") or "").strip().lower()
-    with redemption_lock():
+    expected_to = str(payload.get("to_addr") or "").strip().lower()
+    with acquire_redemption_lock(redemption_lock, account.id):
         refresh_rt_from_config(config, account)
         access_token = graph_access_token(
             account.oauth,
@@ -490,8 +445,15 @@ def reconcile_graph_sent(
                 account,
             ),
         )
-    headers = {"Authorization": f"Bearer {access_token}"}
-    params = {"$top": 10, "$orderby": "sentDateTime desc"}
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Prefer": GRAPH_IMMUTABLE_PREFER,
+    }
+    params = {
+        "$top": 10,
+        "$orderby": "sentDateTime desc",
+        "$select": "id,subject,sentDateTime,toRecipients",
+    }
     try:
         response = requests.get(
             "https://graph.microsoft.com/v1.0/me/mailFolders/SentItems/messages",
@@ -512,6 +474,14 @@ def reconcile_graph_sent(
             continue
         if subject and str(item.get("subject") or "").strip().lower() != subject:
             continue
+        recipients = item.get("toRecipients")
+        if expected_to and isinstance(recipients, list) and recipients:
+            addrs = {
+                str((r.get("emailAddress") or {}).get("address") or "").strip().lower()
+                for r in recipients if isinstance(r, dict)
+            }
+            if expected_to not in addrs:
+                continue
         sent = item.get("sentDateTime")
         if sent is not None:
             try:

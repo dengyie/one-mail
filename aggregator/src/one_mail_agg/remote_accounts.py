@@ -35,20 +35,20 @@ def _folders(value) -> list[str]:
     return folders or ["INBOX"]
 
 
-def _optional_int(value, default: int = 0) -> int:
-    """Parse an optional TCP port and reject values outside its legal range."""
+def _optional_int(value, default: int = 0, *, min_value: int = 1, max_value: int = 65535) -> int:
+    """Parse an optional bounded integer and reject values outside its legal range."""
     if value is None or value == "":
         return default
     # bool is an int subclass, but accepting true as port 1 is never valid
     # configuration.  Also avoid silently truncating floats (int(1.5)).
     if isinstance(value, bool) or not isinstance(value, (int, str)):
-        raise ValueError(f"invalid port: {value!r}")
+        raise ValueError(f"invalid integer: {value!r}")
     if isinstance(value, str) and not value.strip().isdigit():
-        raise ValueError(f"invalid port: {value!r}")
-    port = int(value)
-    if not 1 <= port <= 65535:
-        raise ValueError(f"port out of range: {port}")
-    return port
+        raise ValueError(f"invalid integer: {value!r}")
+    parsed = int(value)
+    if not min_value <= parsed <= max_value:
+        raise ValueError(f"value out of range: {parsed}")
+    return parsed
 
 
 def _optional_bool(value, default=None):
@@ -141,7 +141,7 @@ def fetch_user_accounts(worker_base_url: str, admin_token: str, *,
                 smtp_port=_optional_int(a.get("smtp_port")) or 0,
                 smtp_ssl=_optional_bool(a.get("smtp_ssl")),
                 proxy_policy=str(a.get("proxy_policy") or "auto"),
-                initial_sync_limit=_optional_int(a.get("initial_sync_limit"), 50),
+                initial_sync_limit=_optional_int(a.get("initial_sync_limit"), 50, min_value=0, max_value=10000),
                 user_managed=True,
             ))
         except (KeyError, ValueError, TypeError) as e:

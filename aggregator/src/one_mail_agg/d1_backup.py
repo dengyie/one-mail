@@ -36,94 +36,61 @@ import requests
 
 log = logging.getLogger("one_mail_agg.d1_backup")
 
-API_ORIGIN = "https://api.cloudflare.com"
-POLL_FORMAT = "polling"
-
-# The export is a server-side job, so the poll budget is unrelated to the free
-# plan's 50-subrequest-per-invocation ceiling. A 169 MiB dump finished in four
-# polls; 120 leaves room for a slow day without hanging the scheduler forever.
-MAX_POLLS = 120
-POLL_INTERVAL_SECONDS = 1.0
-REQUEST_TIMEOUT = (10, 60)
-DOWNLOAD_TIMEOUT = (10, 120)
-DOWNLOAD_CHUNK_BYTES = 256 * 1024
-
-MAX_API_RESPONSE_BYTES = 64 * 1024
-MAX_DUMP_BYTES = 4 * 1024 * 1024 * 1024
-MIN_DUMP_BYTES = 1024
-MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
-GZIP_LEVEL = 6
-RETRY_SECONDS = 30 * 60
-
-DEFAULT_KEEP_DAILY = 7
-DEFAULT_KEEP_WEEKLY = 4
-DEFAULT_KEEP_MONTHLY = 6
-DEFAULT_HOUR = 3
-DEFAULT_MINUTE = 10
-
-MAX_CONFIG_BYTES = 4096
-MIN_TOKEN_LENGTH = 20
-MAX_TOKEN_LENGTH = 4096
-
-_ACCOUNT_ID_RE = re.compile(r"[a-fA-F0-9]{32}\Z")
-_DATABASE_ID_RE = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\Z")
-_DAILY_RE = re.compile(r"\d{4}-\d{2}-\d{2}\.sql\.gz\Z")
-_WEEKLY_RE = re.compile(r"\d{4}-W\d{2}\.sql\.gz\Z")
-_MONTHLY_RE = re.compile(r"\d{4}-\d{2}\.sql\.gz\Z")
-_CONFIG_KEYS = frozenset({
-    "account_id", "database_id", "root", "keep_daily", "keep_weekly",
-    "keep_monthly", "hour", "minute", "min_free_bytes",
-})
-
-TIERS = (
-    ("daily", _DAILY_RE, "keep_daily"),
-    ("weekly", _WEEKLY_RE, "keep_weekly"),
-    ("monthly", _MONTHLY_RE, "keep_monthly"),
+from .d1_backup_io import (
+    API_ORIGIN,
+    BackupError,
+    BackupResult,
+    BackupSettings,
+    DEFAULT_HOUR,
+    DEFAULT_KEEP_DAILY,
+    DEFAULT_KEEP_MONTHLY,
+    DEFAULT_KEEP_WEEKLY,
+    DEFAULT_MINUTE,
+    DOWNLOAD_CHUNK_BYTES,
+    DOWNLOAD_TIMEOUT,
+    GZIP_LEVEL,
+    MAX_API_RESPONSE_BYTES,
+    MAX_CONFIG_BYTES,
+    MAX_DUMP_BYTES,
+    MAX_POLLS,
+    MAX_TOKEN_LENGTH,
+    MIN_DUMP_BYTES,
+    MIN_FREE_BYTES,
+    MIN_TOKEN_LENGTH,
+    POLL_FORMAT,
+    POLL_INTERVAL_SECONDS,
+    REQUEST_TIMEOUT,
+    RETRY_SECONDS,
+    TIERS,
+    _ACCOUNT_ID_RE,
+    _CONFIG_KEYS,
+    _DAILY_RE,
+    _DATABASE_ID_RE,
+    _MONTHLY_RE,
+    _WEEKLY_RE,
+    _api_result,
+    _auth,
+    _bounded_int,
+    _detail,
+    _errors,
+    _is_https,
+    _link,
+    _prepare_root,
+    _prune,
+    _prune_all,
+    _read_config,
+    _read_token,
+    _record,
+    _require_free_space,
+    _require_sql,
+    _require_string,
+    _sha256,
 )
-
-
-class BackupError(RuntimeError):
-    """A safe, single-word failure code plus an optional non-secret detail."""
-
-    def __init__(self, code: str, detail: str | None = None):
-        self.code = code
-        self.detail = detail
-        super().__init__(code if detail is None else f"{code}: {detail}")
 
 
 class ExportUrl(NamedTuple):
     signed_url: str
     polls: int
-
-
-@dataclass(frozen=True)
-class BackupSettings:
-    account_id: str
-    database_id: str
-    root: Path
-    token: str = field(repr=False)
-    keep_daily: int = DEFAULT_KEEP_DAILY
-    keep_weekly: int = DEFAULT_KEEP_WEEKLY
-    keep_monthly: int = DEFAULT_KEEP_MONTHLY
-    hour: int = DEFAULT_HOUR
-    minute: int = DEFAULT_MINUTE
-    min_free_bytes: int = MIN_FREE_BYTES
-
-    def keep(self, tier: str) -> int:
-        return {"daily": self.keep_daily, "weekly": self.keep_weekly,
-                "monthly": self.keep_monthly}[tier]
-
-
-@dataclass(frozen=True)
-class BackupResult:
-    ok: bool
-    error: str | None = None
-    files: tuple[str, ...] = ()
-    removed: tuple[str, ...] = ()
-    raw_bytes: int = 0
-    bytes: int = 0
-    sha256: str | None = None
-    polls: int = 0
 
 
 def export_endpoint(account_id: str, database_id: str) -> str:
@@ -147,7 +114,8 @@ def new_session() -> requests.Session:
 def create_export(session, endpoint: str, token: str,
                   timeout=REQUEST_TIMEOUT) -> str:
     response = session.post(endpoint, headers=_auth(token),
-                            json={"output_format": POLL_FORMAT}, timeout=timeout)
+                            json={"output_format": POLL_FORMAT},
+                            timeout=timeout, allow_redirects=False)
     result = _api_result(response, "create")
     bookmark = result.get("at_bookmark")
     if not isinstance(bookmark, str) or not bookmark:
@@ -168,6 +136,7 @@ def wait_for_export(session, endpoint: str, token: str, bookmark: str, *,
             headers=_auth(token),
             json={"output_format": POLL_FORMAT, "current_bookmark": current},
             timeout=timeout,
+            allow_redirects=False,
         )
         result = _api_result(response, f"poll {attempt}")
         status = result.get("status")
@@ -205,7 +174,7 @@ def download_dump(session, url: str, target: Path, *,
     head = b""
     try:
         # No Authorization header: the url carries its own signature.
-        with session.get(url, stream=True, timeout=timeout) as response:
+        with session.get(url, stream=True, timeout=timeout, allow_redirects=False) as response:
             if response.status_code != 200:
                 raise BackupError("download_failed", f"HTTP {response.status_code}")
             with part.open("wb") as raw_file, gzip.GzipFile(
@@ -220,6 +189,9 @@ def download_dump(session, url: str, target: Path, *,
                     if len(head) < 16:
                         head += chunk[:16 - len(head)]
                     zipped.write(chunk)
+                zipped.flush()
+                raw_file.flush()
+                os.fsync(raw_file.fileno())
         _require_sql(head, raw_bytes)
         size = part.stat().st_size
         if size == 0:
@@ -237,6 +209,7 @@ def run_backup(settings: BackupSettings, *, session=None,
                now: datetime | None = None, sleep=time.sleep) -> BackupResult:
     now = now or datetime.now().astimezone()
     root = settings.root
+    owned_session = session is None
     try:
         _prepare_root(root)
         _require_free_space(root, settings.min_free_bytes)
@@ -264,10 +237,16 @@ def run_backup(settings: BackupSettings, *, session=None,
         log.error("D1 backup failed: %s", error)
         return BackupResult(ok=False, error=str(error))
     except (requests.RequestException, OSError) as error:
-        code = "local_io" if isinstance(error, OSError) else "transport_error"
+        # RequestException subclasses IOError (OSError); check RequestException first!
+        code = "transport_error" if isinstance(error, requests.RequestException) else "local_io"
         _record(root, now, ok=False, error=code, detail=type(error).__name__)
         log.error("D1 backup failed: %s (%s)", code, type(error).__name__)
         return BackupResult(ok=False, error=f"{code}: {type(error).__name__}")
+    finally:
+        if owned_session and session is not None:
+            close_fn = getattr(session, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     files = (str(daily.relative_to(root)).replace(os.sep, "/"), *linked)
     _record(root, now, ok=True, files=files, raw_bytes=meta["raw_bytes"],
@@ -331,7 +310,13 @@ def run_forever(settings: BackupSettings, *, session_factory=new_session,
     while True:
         now = clock()
         if needs_today(settings, now) and (retry_at is None or now >= retry_at):
-            result = run_backup(settings, session=session_factory(), now=now, sleep=sleep)
+            session = session_factory()
+            try:
+                result = run_backup(settings, session=session, now=now, sleep=sleep)
+            finally:
+                close_fn = getattr(session, "close", None)
+                if callable(close_fn):
+                    close_fn()
             if result.ok:
                 retry_at = None
                 target = next_run_at(clock(), settings.hour, settings.minute)
@@ -363,186 +348,6 @@ def main(argv: list[str] | None = None) -> int:
         return run_forever(settings)
     result = run_backup(settings)
     return 0 if result.ok else 1
-
-
-def _auth(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-
-
-def _api_result(response, context: str) -> dict:
-    if len(response.content) > MAX_API_RESPONSE_BYTES:
-        raise BackupError("api_response_too_large", context)
-    try:
-        body = response.json()
-    except ValueError as error:
-        raise BackupError("api_non_json", f"{context}: HTTP {response.status_code}") from error
-    if not isinstance(body, dict):
-        raise BackupError("api_non_json", context)
-    if body.get("success") is not True:
-        raise BackupError("api_error", f"{context}: {_errors(body)}")
-    result = body.get("result")
-    if not isinstance(result, dict):
-        raise BackupError("api_missing_result", context)
-    return result
-
-
-def _errors(body: dict) -> str:
-    errors = body.get("errors")
-    if isinstance(errors, list):
-        messages = [str(item.get("message")) for item in errors
-                    if isinstance(item, dict) and item.get("message")]
-        if messages:
-            return "; ".join(messages)[:200]
-    return "no error detail"
-
-
-def _detail(value) -> str:
-    if isinstance(value, str):
-        return value[:200]
-    if value is None:
-        return "no error detail"
-    return json.dumps(value, sort_keys=True)[:200]
-
-
-def _is_https(url: str) -> bool:
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return False
-    return (parsed.scheme == "https" and bool(parsed.hostname)
-            and "." in (parsed.hostname or "")
-            and parsed.username is None and parsed.password is None)
-
-
-def _require_sql(head: bytes, raw_bytes: int) -> None:
-    # A D1 export is SQL text. An HTML error page from a proxy starts with "<";
-    # checking the prefix first reports the real cause even for a tiny page.
-    stripped = head.lstrip()
-    if not stripped or stripped[:1] == b"<":
-        raise BackupError("dump_not_sql")
-    if raw_bytes < MIN_DUMP_BYTES:
-        raise BackupError("dump_too_small", f"{raw_bytes} bytes")
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _prepare_root(root: Path) -> None:
-    for name, _pattern, _keep in TIERS:
-        (root / name).mkdir(parents=True, exist_ok=True, mode=0o700)
-        (root / name).chmod(0o700)
-
-
-def _require_free_space(root: Path, min_free_bytes: int) -> None:
-    free = shutil.disk_usage(root).free
-    if free < min_free_bytes:
-        raise BackupError("insufficient_disk_space", f"{free} < {min_free_bytes}")
-
-
-def _link(source: Path, target: Path) -> str:
-    """Expose one dump under a second tier name, sharing the inode when possible."""
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    part = target.with_name(target.name + ".part")
-    part.unlink(missing_ok=True)
-    try:
-        os.link(source, part)
-    except OSError:
-        shutil.copyfile(source, part)
-    part.chmod(0o600)
-    os.replace(part, target)
-    return f"{target.parent.name}/{target.name}"
-
-
-def _prune_all(settings: BackupSettings) -> list[str]:
-    removed = []
-    for name, pattern, _keep in TIERS:
-        removed.extend(_prune(settings.root / name, pattern, settings.keep(name)))
-    return removed
-
-
-def _prune(directory: Path, pattern: re.Pattern, keep: int) -> list[str]:
-    """Delete only files that match this tier's exact naming scheme."""
-    if not directory.is_dir():
-        return []
-    removed = []
-    for path in directory.iterdir():
-        if path.name.endswith(".part"):
-            path.unlink(missing_ok=True)
-    names = sorted((path.name for path in directory.iterdir()
-                    if path.is_file() and pattern.match(path.name)), reverse=True)
-    for name in names[keep:]:
-        (directory / name).unlink(missing_ok=True)
-        removed.append(f"{directory.name}/{name}")
-    return removed
-
-
-def _record(root: Path, now: datetime, **entry) -> None:
-    """Append one audit line; a broken ledger must never fail the backup."""
-    line = json.dumps({"at": now.isoformat(timespec="seconds"), **entry},
-                      sort_keys=True, separators=(",", ":")) + "\n"
-    path = root / "runs.jsonl"
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
-            handle.write(line)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError as error:
-        log.warning("could not append %s: %s", path, type(error).__name__)
-
-
-def _read_config(path: Path) -> dict:
-    if not path.is_file():
-        raise BackupError("config_missing", str(path))
-    size = path.stat().st_size
-    if size > MAX_CONFIG_BYTES:
-        raise BackupError("config_too_large", f"{size} bytes")
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeDecodeError) as error:
-        raise BackupError("config_not_json", str(path)) from error
-    if not isinstance(raw, dict):
-        raise BackupError("config_not_object")
-    return raw
-
-
-def _read_token(path: Path) -> str:
-    if os.name == "posix":
-        try:
-            mode = stat.S_IMODE(path.stat().st_mode)
-        except OSError as error:
-            raise BackupError("token_file_unreadable", str(path)) from error
-        if mode & 0o077:
-            raise BackupError("token_file_permissions", "must not be group/world accessible")
-    try:
-        raw = path.read_text(encoding="ascii").strip()
-    except (OSError, UnicodeDecodeError) as error:
-        raise BackupError("token_file_unreadable", str(path)) from error
-    if not MIN_TOKEN_LENGTH <= len(raw) <= MAX_TOKEN_LENGTH:
-        raise BackupError("token_invalid", "unexpected length")
-    if any(character.isspace() or ord(character) < 33 or ord(character) > 126
-           for character in raw):
-        raise BackupError("token_invalid", "contains a non-printable character")
-    return raw
-
-
-def _require_string(raw: dict, key: str) -> str:
-    value = raw.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise BackupError("invalid_config_value", key)
-    return value.strip()
-
-
-def _bounded_int(raw: dict, key: str, default: int, low: int, high: int) -> int:
-    value = raw.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
-        raise BackupError("invalid_config_value", f"{key} must be an integer in [{low}, {high}]")
-    return value
 
 
 if __name__ == "__main__":

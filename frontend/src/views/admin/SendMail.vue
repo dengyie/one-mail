@@ -1,6 +1,7 @@
 <script setup>
 import { useMessage } from 'naive-ui'
 import { useRouter } from 'vue-router'
+import { useMailComposer } from '../../composables/useMailComposer'
 import '@wangeditor/editor/dist/css/style.css'
 import { Editor, Toolbar } from '@wangeditor/editor-for-vue'
 import { useScopedI18n } from '@/i18n/app'
@@ -9,24 +10,17 @@ import { useSessionStorage } from '@vueuse/core'
 import { api } from '../../api'
 import { sanitizeHtml } from '../../utils/sanitize-html'
 import { getRouterPathWithLang } from '../../utils'
-import { getSendMailIdempotencyKey, clearSendMailIdempotencyKey } from '../../utils/idempotency'
 
 const router = useRouter()
 const message = useMessage()
 const isPreview = ref(false)
 const editorRef = shallowRef()
 const sending = ref(false)
-let activeSendMailIdempotencyKey = ''
-
-const currentSendMailIdempotencyKey = () => {
-    if (!activeSendMailIdempotencyKey) activeSendMailIdempotencyKey = getSendMailIdempotencyKey('admin')
-    return activeSendMailIdempotencyKey
-}
-
-const resetSendMailIdempotencyKey = () => {
-    activeSendMailIdempotencyKey = ''
-    clearSendMailIdempotencyKey('admin')
-}
+const {
+    currentIdempotencyKey: currentSendMailIdempotencyKey,
+    resetIdempotencyKey: resetSendMailIdempotencyKey,
+    hasSendMailContent,
+} = useMailComposer('admin')
 
 // 富文本/HTML 预览先消毒再 v-html（自伤防护），与 index/SendMail 同一
 // `sanitizeHtml` 策略：javascript:/data:text/html/form-action 与事件属性剥除。
@@ -44,39 +38,11 @@ const sendMailModel = useSessionStorage('sendMailByAdminModel', {
 
 const { t, locale } = useScopedI18n('views.admin.SendMail')
 
-const contentTypes = [
+const contentTypes = computed(() => [
     { label: t('text'), value: 'text' },
     { label: t('html'), value: 'html' },
     { label: t('rich text'), value: 'rich' },
-]
-
-const normalizeSendMailText = (content) => {
-    return content
-        .replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-}
-
-const hasSendMailContent = (content, contentType) => {
-    if (typeof content !== 'string' || !content) {
-        return false
-    }
-
-    if (contentType === 'text') {
-        return normalizeSendMailText(content).length > 0
-    }
-
-    const container = document.createElement('div')
-    container.innerHTML = content
-    container.querySelectorAll('script, style, noscript, template').forEach((node) => node.remove())
-
-    const plainContent = normalizeSendMailText(container.textContent ?? '')
-    if (plainContent.length > 0) {
-        return true
-    }
-
-    return Boolean(container.querySelector('img, audio, video, iframe, svg, canvas, table'))
-}
+])
 
 const send = async () => {
     if (sending.value) {
@@ -174,8 +140,8 @@ const handleCreated = (editor) => {
     <div class="center">
         <n-card :bordered="false" embedded>
             <n-flex justify="end">
-                <n-button tertiary @click="router.push(getRouterPathWithLang('/admin/sendbox', locale.value))">{{ t('viewOutbound') }}</n-button>
-                <n-button tertiary @click="router.push(getRouterPathWithLang('/admin/send-unknown', locale.value))">{{ t('viewUnknown') }}</n-button>
+                <n-button tertiary @click="router.push(getRouterPathWithLang('/admin/sendbox', locale))">{{ t('viewOutbound') }}</n-button>
+                <n-button tertiary @click="router.push(getRouterPathWithLang('/admin/send-unknown', locale))">{{ t('viewUnknown') }}</n-button>
                 <n-button type="primary" :loading="sending" :disabled="sending" @click="send">{{ t('send') }}</n-button>
             </n-flex>
             <div class="left">

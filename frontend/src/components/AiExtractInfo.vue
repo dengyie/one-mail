@@ -83,9 +83,17 @@ const copyToClipboard = async () => {
 };
 
 const openLink = () => {
-  if (isLink.value && aiExtract.value.result) {
-    window.open(aiExtract.value.result, '_blank');
+  if (!isLink.value || !aiExtract.value?.result) return;
+  try {
+    const parsed = new URL(aiExtract.value.result);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+      return;
+    }
+  } catch {
+    // Reject invalid URLs below.
   }
+  message.error(t('invalidLink') || '无效链接');
 };
 </script>
 

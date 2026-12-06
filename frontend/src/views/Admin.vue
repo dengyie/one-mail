@@ -1,7 +1,7 @@
 <script setup>
 import MailIcon from '../components/ui/MailIcon.vue'
 import { useMessage } from 'naive-ui'
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import { useScopedI18n } from '@/i18n/app'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -10,37 +10,24 @@ import { api } from '../api'
 import { getRouterPathWithLang, hashPassword } from '../utils'
 import Turnstile from '../components/Turnstile.vue'
 
-import SenderAccess from './admin/SenderAccess.vue'
-import Statistics from "./admin/Statistics.vue"
-import SendBox from './admin/SendBox.vue'
-import Account from './admin/Account.vue'
-import CreateAccount from './admin/CreateAccount.vue'
-import AccountSettings from './admin/AccountSettings.vue'
-import UserManagement from './admin/UserManagement.vue'
-import UserSettings from './admin/UserSettings.vue'
-import UserOauth2Settings from './admin/UserOauth2Settings.vue'
-import RoleAddressConfig from './admin/RoleAddressConfig.vue'
-import Mails from './admin/Mails.vue'
-import MailsUnknow from './admin/MailsUnknow.vue'
-import About from './common/About.vue'
-import Maintenance from './admin/Maintenance.vue'
-import DatabaseManager from './admin/DatabaseManager.vue'
-import ShardMaintenance from './admin/ShardMaintenance.vue'
-import Appearance from './common/Appearance.vue'
-import Telegram from './admin/Telegram.vue'
-import Webhook from './admin/Webhook.vue'
-import MailWebhook from './admin/MailWebhook.vue'
-import WorkerConfig from './admin/WorkerConfig.vue'
-import IpBlacklistSettings from './admin/IpBlacklistSettings.vue'
-import AiExtractSettings from './admin/AiExtractSettings.vue'
-import AdminSendMail from './admin/SendMail.vue'
-import UnknownSendMail from './admin/UnknownSendMail.vue'
-import AccountHealth from './admin/AccountHealth.vue'
-import AttachmentManagement from './admin/AttachmentManagement.vue'
+const SenderAccess = defineAsyncComponent(() => import('./admin/SenderAccess.vue'))
+const Statistics = defineAsyncComponent(() => import('./admin/Statistics.vue'))
+const SendBox = defineAsyncComponent(() => import('./admin/SendBox.vue'))
+const Account = defineAsyncComponent(() => import('./admin/Account.vue'))
+const AccountSettings = defineAsyncComponent(() => import('./admin/AccountSettings.vue'))
+const UserManagement = defineAsyncComponent(() => import('./admin/UserManagement.vue'))
+const DatabaseManager = defineAsyncComponent(() => import('./admin/DatabaseManager.vue'))
+const ShardMaintenance = defineAsyncComponent(() => import('./admin/ShardMaintenance.vue'))
+const Webhook = defineAsyncComponent(() => import('./admin/Webhook.vue'))
+const AiExtractSettings = defineAsyncComponent(() => import('./admin/AiExtractSettings.vue'))
+const AdminSendMail = defineAsyncComponent(() => import('./admin/SendMail.vue'))
+const UnknownSendMail = defineAsyncComponent(() => import('./admin/UnknownSendMail.vue'))
+const AccountHealth = defineAsyncComponent(() => import('./admin/AccountHealth.vue'))
+const AttachmentManagement = defineAsyncComponent(() => import('./admin/AttachmentManagement.vue'))
 
 const {
   adminAuth, adminTab, loading,
-  showAdminPage, adminLoginMode, userSettings,
+  showAdminPage, userSettings,
   openSettings, userJwt
 } = useGlobalState()
 const message = useMessage()
@@ -122,7 +109,7 @@ onMounted(async () => {
     </div>
 
     <!-- 2. 未登录访客密码弹窗 -->
-    <div v-else-if="!adminAuth" class="p-8 bg-white/90 dark:bg-slate-900/90 rounded-3xl border border-slate-200/80 dark:border-slate-800/80 max-w-md mx-auto my-12 shadow-sm text-center">
+    <div v-else-if="!showAdminPage" class="p-8 bg-white/90 dark:bg-slate-900/90 rounded-3xl border border-slate-200/80 dark:border-slate-800/80 max-w-md mx-auto my-12 shadow-sm text-center">
       <div class="w-14 h-14 rounded-2xl bg-amber-500/10 text-amber-500 flex items-center justify-center mx-auto mb-4 text-2xl">
         <MailIcon name="key" :size="25" />
       </div>

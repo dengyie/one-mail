@@ -161,7 +161,7 @@ export class D1QuotaCoordinatorDurableObject implements DurableObject {
             const stale = [...expiredHours.keys()].filter((k) => k.slice(HOUR_PREFIX.length) !== currentHour);
             if (!stale.length) break;
             await this.state.storage.delete(stale);
-            more = stale.length === CLEANUP_BATCH_SIZE;
+            more ||= stale.length === CLEANUP_BATCH_SIZE;
         }
         await this.state.storage.setAlarm(more ? now + 1_000 : (Math.floor(now / DAY_MS) + 1) * DAY_MS + 1_000);
     }

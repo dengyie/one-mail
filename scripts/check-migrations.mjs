@@ -22,29 +22,65 @@ const DB_DIR = join(ROOT, "db");
 const SCHEMA_FILES = ["schema.sql", "shard-schema.sql"];
 const MIGRATION_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}-.*\.sql$/;
 
-/** CREATE TABLE / INDEX / TRIGGER names, normalized (quotes stripped). */
-function objectsIn(sql) {
-    const objects = new Map();
-    const renamedAway = new Set();
-    const dropped = new Set();
-    const patterns = [
+function stripSqlComments(sql) {
+    return sql
+        .replace(/\/\*[\s\S]*?\*\//g, " ")
+        .replace(/--[^\n]*/g, " ");
+}
+
+/** CREATE / RENAME / DROP events sorted in statement offset order. */
+function eventsIn(sql) {
+    const clean = stripSqlComments(sql);
+    const events = [];
+    const createPatterns = [
         /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)/gi,
         /CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)\s+ON/gi,
         /CREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)/gi,
     ];
-    for (const pattern of patterns) {
-        for (const match of sql.matchAll(pattern)) {
-            const name = normalizeName(match[1]);
-            objects.set(name, (match[0] || "").trim().split(/\s+/)[1] || "object");
+    for (const pattern of createPatterns) {
+        for (const match of clean.matchAll(pattern)) {
+            events.push({
+                index: match.index ?? 0,
+                type: "create",
+                name: normalizeName(match[1]),
+                kind: (match[0] || "").trim().split(/\s+/)[1] || "object",
+            });
         }
     }
-    for (const match of sql.matchAll(/ALTER\s+TABLE\s+([A-Za-z0-9_."`[\]]+)\s+RENAME\s+TO\s+([A-Za-z0-9_."`[\]]+)/gi)) {
-        renamedAway.add(normalizeName(match[1]));
+    for (const match of clean.matchAll(/ALTER\s+TABLE\s+([A-Za-z0-9_."`[\]]+)\s+RENAME\s+TO\s+([A-Za-z0-9_."`[\]]+)/gi)) {
+        events.push({
+            index: match.index ?? 0,
+            type: "rename",
+            from: normalizeName(match[1]),
+            to: normalizeName(match[2]),
+        });
     }
-    for (const match of sql.matchAll(/DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)/gi)) {
-        dropped.add(normalizeName(match[1]));
+    for (const match of clean.matchAll(/DROP\s+(?:TABLE|INDEX|TRIGGER)\s+(?:IF\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)/gi)) {
+        events.push({
+            index: match.index ?? 0,
+            type: "drop",
+            name: normalizeName(match[1]),
+        });
     }
-    return { objects, renamedAway, dropped };
+    events.sort((a, b) => a.index - b.index);
+    return events;
+}
+
+/** CREATE TABLE / INDEX / TRIGGER names, normalized (quotes stripped). */
+function objectsIn(sql) {
+    const objects = new Map();
+    for (const ev of eventsIn(sql)) {
+        if (ev.type === "create") {
+            objects.set(ev.name, ev.kind);
+        } else if (ev.type === "rename") {
+            const kind = objects.get(ev.from) || "TABLE";
+            objects.delete(ev.from);
+            objects.set(ev.to, kind);
+        } else if (ev.type === "drop") {
+            objects.delete(ev.name);
+        }
+    }
+    return objects;
 }
 
 function normalizeName(raw) {
@@ -63,28 +99,38 @@ function loadSchemaText() {
 
 function main() {
     const schemaText = loadSchemaText();
-    const known = objectsIn(schemaText).objects;
+    const known = objectsIn(schemaText);
 
     const drift = [];
-    let checked = 0;
+    const migrationFiles = readdirSync(DB_DIR)
+        .filter((entry) => MIGRATION_PATTERN.test(entry) && entry.endsWith(".sql"))
+        .sort();
 
-    for (const entry of readdirSync(DB_DIR)) {
-        if (!MIGRATION_PATTERN.test(entry)) continue;
-        const file = join(DB_DIR, entry);
-        if (!file.endsWith(".sql")) continue;
-        const sql = readFileSync(file, "utf8");
-        checked += 1;
-        const { objects, renamedAway, dropped } = objectsIn(sql);
-        for (const [name, kind] of objects) {
-            // A table rebuilt through a temporary name (CREATE v2 -> RENAME) or
-            // dropped as part of an idempotent rebuild is not a permanent
-            // schema object; only its final name is checked.
-            if (renamedAway.has(name) || dropped.has(name)) continue;
-            if (!known.has(name)) {
-                drift.push({ migration: entry, kind, name });
+    // Replay migrations chronologically so DROP + CREATE of the same index or
+    // sequential table swaps reflect exact net schema state.
+    const liveObjects = new Map();
+    for (const entry of migrationFiles) {
+        const sql = readFileSync(join(DB_DIR, entry), "utf8");
+        for (const ev of eventsIn(sql)) {
+            if (ev.type === "create") {
+                liveObjects.set(ev.name, { kind: ev.kind, migration: entry });
+            } else if (ev.type === "rename") {
+                const prev = liveObjects.get(ev.from);
+                liveObjects.delete(ev.from);
+                liveObjects.set(ev.to, { kind: prev?.kind || "TABLE", migration: entry });
+            } else if (ev.type === "drop") {
+                liveObjects.delete(ev.name);
             }
         }
     }
+
+    for (const [name, { kind, migration }] of liveObjects) {
+        if (!known.has(name)) {
+            drift.push({ migration, kind, name });
+        }
+    }
+
+    const checked = migrationFiles.length;
 
     if (drift.length > 0) {
         console.error("Migration objects missing from the canonical schema files:");

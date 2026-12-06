@@ -2,11 +2,25 @@ import type { Context } from "hono";
 
 import type { OutboundJobRow, OutboundStatus } from "../core/outbound_mail.ts";
 import { isOutboundStatus } from "../core/outbound_mail.ts";
+import { cleanupJobAttachments } from "./outbound_attachments.ts";
 
+const MAX_ATTEMPTS = 5;
 const MAX_CLAIM = 50;
 const LEASE_MS = 60_000;
 const MAX_RETRY_MS = 5 * 60_000;
-const MAX_ATTEMPTS = 5;
+const runCleanupInBackground = (c: Context<HonoCustomType>, jobId: string): Promise<void> | void => {
+    const task = cleanupAttachmentsAfterTerminal(c, jobId);
+    try {
+        const ctx = (c as unknown as { executionCtx?: { waitUntil?: (p: Promise<unknown>) => void } }).executionCtx;
+        if (typeof ctx?.waitUntil === "function") {
+            ctx.waitUntil(task);
+            return;
+        }
+    } catch {
+        // Hono throws when executionCtx is absent in unit tests; fall through and await.
+    }
+    return task;
+};
 
 type ClaimBody = { lease_token?: string; limit?: number };
 type ReportBody = {
@@ -22,6 +36,19 @@ const changesOf = (result: D1Result<unknown> | undefined): number =>
 
 const staleLeaseResponse = (c: Context<HonoCustomType>) =>
     c.json({ error: "stale or unknown lease" }, 409);
+
+/**
+ * Attachment cleanup is best-effort: the job status is already durable, and a
+ * storage or D1 hiccup here must not turn a reported result into an error.
+ * Retry branches deliberately do not call this.
+ */
+const cleanupAttachmentsAfterTerminal = async (c: Context<HonoCustomType>, jobId: string): Promise<void> => {
+    try {
+        await cleanupJobAttachments(c.env, jobId);
+    } catch (error) {
+        console.error("outbound attachment cleanup failed", { job_id: jobId, error });
+    }
+};
 
 /**
  * POST /admin/unified/outbound/claim
@@ -42,12 +69,24 @@ export const claimOutboundJobs = async (c: Context<HonoCustomType>) => {
     const now = Date.now();
     const leaseUntil = now + LEASE_MS;
 
-    // Recover jobs whose previous claimant died or timed out.
-    await c.env.DB.prepare(
-        `UPDATE outbound_mail_jobs
-            SET status = 'pending', lease_token = NULL, lease_until = NULL, updated_at = ?
-          WHERE status = 'processing' AND lease_until IS NOT NULL AND lease_until <= ?`,
-    ).bind(now, now).run();
+    // Recover jobs whose previous claimant died or timed out. First fail jobs
+    // whose attempts budget is already exhausted so poison pills cannot spin.
+    await c.env.DB.batch([
+        c.env.DB.prepare(
+            `UPDATE outbound_mail_jobs
+                SET status = 'failed', lease_token = NULL, lease_until = NULL,
+                    last_error = COALESCE(last_error, 'lease expired after max attempts'),
+                    completed_at = ?, updated_at = ?
+              WHERE status = 'processing' AND attempts >= ?
+                AND lease_until IS NOT NULL AND lease_until <= ?`,
+        ).bind(now, now, MAX_ATTEMPTS, now),
+        c.env.DB.prepare(
+            `UPDATE outbound_mail_jobs
+                SET status = 'pending', lease_token = NULL, lease_until = NULL, updated_at = ?
+              WHERE status = 'processing' AND attempts < ?
+                AND lease_until IS NOT NULL AND lease_until <= ?`,
+        ).bind(now, MAX_ATTEMPTS, now),
+    ]);
 
     // Claim ready jobs in FIFO order. The UPDATE re-checks `status = 'pending'`
     // so a stale candidate cannot be double-leased.
@@ -68,9 +107,10 @@ export const claimOutboundJobs = async (c: Context<HonoCustomType>) => {
                 lease_token = ?, lease_until = ?, updated_at = ?
           WHERE id = ? AND status = 'pending' AND next_attempt_at <= ?`,
     ).bind(leaseToken, leaseUntil, now, candidate.id, now));
-    if (leaseStatements.length) {
-        await c.env.DB.batch(leaseStatements);
+    if (leaseStatements.length === 0) {
+        return c.json({ jobs: [], lease_until: leaseUntil });
     }
+    await c.env.DB.batch(leaseStatements);
 
     const claimed = await c.env.DB.prepare(
         `SELECT id, account_id, from_addr, to_addr, subject,
@@ -133,6 +173,7 @@ export const reportOutboundResult = async (c: Context<HonoCustomType>) => {
                     AND lease_until IS NOT NULL AND lease_until > ?`,
             ).bind(error || "retry limit exceeded", now, now, job.id, leaseToken, now).run();
             if (changesOf(result) !== 1) return staleLeaseResponse(c);
+            await runCleanupInBackground(c, job.id);
             return c.json({ ok: true, status: "failed" });
         }
 
@@ -169,6 +210,8 @@ export const reportOutboundResult = async (c: Context<HonoCustomType>) => {
             AND lease_until IS NOT NULL AND lease_until > ?`,
     ).bind(terminal, error, providerMessageId, now, now, job.id, leaseToken, now).run();
     if (changesOf(result) !== 1) return staleLeaseResponse(c);
+
+    await runCleanupInBackground(c, job.id);
 
     return c.json({ ok: true, status: terminal });
 };

@@ -192,11 +192,20 @@ def test_oauth_factory_holds_redemption_lock_while_redeeming(tmp_path, monkeypat
                         lambda account, *, timeout=0, **_kw: SimpleNamespace(
                             oauth2_login=lambda u, tok: None))
 
+    events = []
+    orig_fake = fake_token_fn
+    monkeypatch.setitem(
+        oauth_mod._TOKEN_FN,
+        "msa",
+        lambda o, on_rotated=None: (events.append("factory_redeem_start"), orig_fake(o, on_rotated))[1],
+    )
+
     def holder():
-        with redemption_lock():
+        with redemption_lock(acc.id):
             holder_inside.set()
             try:
                 fake_token_fn({}, None)
+                events.append("holder_done")
             finally:
                 holder_released.set()
 
@@ -212,6 +221,7 @@ def test_oauth_factory_holds_redemption_lock_while_redeeming(tmp_path, monkeypat
     assert holder_released.is_set()
     # 旁路线程必须等 holder 释放锁，即等待时间接近 0.2s 而不是立即返回
     assert waited >= 0.1, f"factory 未等待 redemption_lock: {waited:.3f}s"
+    assert events.index("holder_done") < events.index("factory_redeem_start")
 
 
 def test_graph_access_token_locked_reads_fresh_rt(tmp_path, monkeypatch):
@@ -451,3 +461,70 @@ def test_redemption_lock_shares_state_with_config_rewrite_lock():
     """两个锁都在 token_store 进程级命名空间内（IDLE/轮询/mutation 同进程共用）。"""
     assert token_store._REDEMPTION_LOCK is not None
     assert token_store._CONFIG_REWRITE_LOCK is not None
+
+
+def test_superseded_rt_map_does_not_clobber_user_reauth_and_wal_orders_before_post(tmp_path, monkeypatch):
+    cfg = Config(
+        worker_base_url="https://w",
+        admin_token="t",
+        accounts=[],
+        state_path=str(tmp_path / "state.json"),
+    )
+    acc = AccountConfig(
+        id="usr-rt-1", source="imap_outlook", host="outlook.office365.com", port=993,
+        username="u@outlook.com", password="", user_managed=True,
+        oauth={"provider": "msa", "client_id": "cid", "refresh_token": "RT-1"},
+    )
+    refresh_rt_from_config(cfg, acc)
+
+    call_log = []
+
+    def fake_report(base, token, aid, rt):
+        wal_data = token_store._load_wal(token_store._wal_path(cfg))
+        call_log.append(("post", rt, dict(wal_data)))
+        return False
+
+    monkeypatch.setattr(token_store, "report_refresh_token_to_worker", fake_report)
+
+    with pytest.raises(token_store.TokenPersistenceError):
+        token_store.persist_rotated_refresh_token(cfg, acc, "RT-2", previous_refresh_token="RT-1")
+    # WAL must already be persisted BEFORE POST runs and stay on disk when POST fails.
+    assert call_log == [("post", "RT-2", {"usr-rt-1": {"rt": "RT-2", "prev_rt": "RT-1"}})]
+
+    stale_snapshot = AccountConfig(
+        id="usr-rt-1", source="imap_outlook", host="outlook.office365.com", port=993,
+        username="u@outlook.com", password="", user_managed=True,
+        oauth={"provider": "msa", "client_id": "cid", "refresh_token": "RT-1"},
+    )
+    refresh_rt_from_config(cfg, stale_snapshot)
+    assert stale_snapshot.oauth["refresh_token"] == "RT-2"
+
+    # Brand-new RT from user Web UI re-auth must NOT be overwritten by RT-2!
+    reauth_snapshot = AccountConfig(
+        id="usr-rt-1", source="imap_outlook", host="outlook.office365.com", port=993,
+        username="u@outlook.com", password="", user_managed=True,
+        oauth={"provider": "msa", "client_id": "cid", "refresh_token": "RT-WEB-NEW"},
+    )
+    refresh_rt_from_config(cfg, reauth_snapshot)
+    assert reauth_snapshot.oauth["refresh_token"] == "RT-WEB-NEW"
+
+    monkeypatch.setattr(token_store, "report_refresh_token_to_worker", lambda *a: True)
+    assert token_store.flush_pending_rt_writebacks(cfg) == 1
+    assert token_store._load_wal(token_store._wal_path(cfg)) == {}
+
+
+def test_flush_pending_rt_clears_404_gone_account_from_wal(tmp_path, monkeypatch):
+    cfg = Config(
+        worker_base_url="https://w",
+        admin_token="t",
+        accounts=[],
+        state_path=str(tmp_path / "state.json"),
+    )
+    token_store._record_wal_rt(cfg, "deleted-acc", "RT-GONE", prev_rt="RT-OLD")
+    monkeypatch.setattr(
+        token_store.requests,
+        "post",
+        lambda *a, **kw: type("Resp", (), {"status_code": 404, "text": "not found"})(),
+    )
+    assert token_store.flush_pending_rt_writebacks(cfg) == 0
+    assert token_store._load_wal(token_store._wal_path(cfg)) == {}

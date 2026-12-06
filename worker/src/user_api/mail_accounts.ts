@@ -3,65 +3,31 @@ import { Context } from "hono";
 import i18n from "../i18n";
 import { checkRegistrationRateLimit, getMaxMailAccountCount } from "../utils";
 import { commonGetUserRole } from "../common";
-import { encryptCredCtx as encryptCred, decryptCredCtx as decryptCred } from "./cred_crypto";
-import { unsupportedMailAccountAction, mergeRotatedRefreshToken } from "../unified/mail_account_actions";
+import { encryptCredCtx as encryptCred } from "./cred_crypto";
+import { unsupportedMailAccountAction } from "../unified/mail_account_actions";
 import { hasRemoteShards, loadShardMap, purgeShardAccounts } from "../unified/federation.ts";
-import { ensureAccountLifecycleTable, lifecycleUpsert } from "../unified/account_lifecycle_schema.ts";
+import { ensureAccountLifecycleTable, lifecycleState, lifecycleUpsert } from "../unified/account_lifecycle_schema.ts";
 import { discoverMailConfig } from "../core/mail_auto_discovery";
-import { safeFolders, withSpamFolders } from "./mail_folders";
+import { safeFolders } from "./mail_folders";
 import { validateMailAccountCreateTarget } from "./mail_target_policy";
 import { MailAccountRow, safeRow } from "./mail_account_view";
 import { normalizeRequestedAliases, setAliases } from "./mail_account_aliases";
+import {
+    ALLOWED_PROTOCOLS,
+    ALLOWED_SOURCES,
+    OAUTH_PROVIDERS,
+    parseOptionalBoolean,
+    parseOptionalPort,
+    validatePop3Settings,
+} from "./mail_account_validation";
+import {
+    exportForAggregator,
+    reportRefreshToken,
+    reportStatus,
+    setCanSend,
+} from "../admin_api/aggregator_accounts_api";
 
-// 每用户最多可接入的外部邮箱数（全局默认）。外部邮箱不消耗 mangoqwq 域名地址配额
-// （maxAddressCount 已在 utils.ts isAddressCountLimitReached 排除 source_meta='external'
-// 行），独立计数，防止滥用归集资源。上限可按角色配（role_address_config.maxMailAccountCount），
-// 见 utils.ts getMaxMailAccountCount；缺失/负数回退此默认值。
-
-// source 白名单：前端下拉的预设 + 自定义。host/port 由用户填，这里只校验 source 枚举。
-// graph_outlook / agently：REST-only source（graph_source.py / agently_source.py）。
-const ALLOWED_SOURCES = new Set([
-    "imap_gmail", "imap_outlook", "imap_qq", "imap_163", "imap_custom", "graph_outlook",
-    "agently",
-]);
-const ALLOWED_PROTOCOLS = new Set(["auto", "imap", "pop3"]);
-
-// OAuth provider 白名单（review W1-3）。唯一依据 = aggregator
-// `aggregator/src/one_mail_agg/oauth.py` 的 `_TOKEN_FN` 支持集：gmail / outlook
-// （组织） / msa（个人 Hotmail/Outlook.com，含别名 hotmail / outlook_personal）。
-// graph / agently 不进 _TOKEN_FN，各走 graph_source.py / agently_source.py。
-// 其它 provider 在 `oauth_client_factory` 里 `_TOKEN_FN[provider]` 会直接 KeyError，
-// 冻结整轮聚合器同步（unknown provider 在 main.py 已做账号级隔离，但落库前仍 400）。
-// config 侧 provider 字符串由聚合器定义，聚合器侧 normalize_provider 会把
-// hotmail / outlook_personal 归一化为 msa；白名单应同时放行三者以免误拒。
-const OAUTH_PROVIDERS = new Set(["gmail", "outlook", "msa", "hotmail", "outlook_personal", "graph", "agently"]);
-
-function parseOptionalBoolean(value: unknown, fallback: boolean): boolean | undefined;
-function parseOptionalBoolean(value: unknown, fallback: boolean | null): boolean | null | undefined;
-function parseOptionalBoolean(value: unknown, fallback: boolean | null): boolean | null | undefined {
-    if (value == null || value === "") return fallback;
-    if (typeof value !== "boolean") return undefined;
-    return value;
-};
-
-const parseOptionalPort = (value: unknown): number | null | undefined => {
-    if (value == null || value === "") return null;
-    const port = typeof value === "number" ? value : Number(value);
-    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : undefined;
-};
-
-/** Validate the POP3 transport tuple without silently weakening its meaning.
- * SSL and STLS are alternatives: STLS starts on plaintext and upgrades, while
- * SSL starts with TLS.  Plain POP3 remains representable for legacy accounts;
- * callers can distinguish that deliberate configuration as both flags false.
- */
-export const validatePop3Settings = (ssl: boolean | null, useStls: boolean, fallbackSsl = true): boolean =>
-    !((ssl ?? fallbackSsl) && useStls);
-
-const boundedError = (error: unknown, prefix: string): string => {
-    const detail = error instanceof Error ? error.message : String(error);
-    return `${prefix}: ${detail}`.slice(0, 200);
-};
+export { validatePop3Settings };
 
 class ExternalBindingConflictError extends Error {
     constructor(message: string) {
@@ -391,7 +357,7 @@ const UserMailAccountsModule = {
         const msgs = i18n.getMessagesbyContext(c);
         const { user_id } = c.get("userPayload");
         const { id } = c.req.param();
-        // WHERE user_id 防越权删除他人账号
+        // WHERE user_id 防越权删除他人账号；deleting 允许重入以完成中断的清理
         const row = await c.env.DB.prepare(
             `SELECT username FROM user_mail_accounts WHERE id = ? AND user_id = ?`
         ).bind(id, user_id).first<{ username: string }>();
@@ -412,6 +378,15 @@ const UserMailAccountsModule = {
             return c.text(msgs.OperationFailedMsg, 500);
         }
         await c.env.DB.batch([
+            c.env.DB.prepare(
+                `DELETE FROM mail_mutation_jobs WHERE account_id = ?`
+            ).bind(id),
+            c.env.DB.prepare(
+                `DELETE FROM outbound_mail_jobs WHERE account_id = ?`
+            ).bind(id),
+            c.env.DB.prepare(
+                `DELETE FROM mail_account_folders WHERE mail_account_id = ?`
+            ).bind(id),
             c.env.DB.prepare(
                 `DELETE FROM emails WHERE account_id = ?`
             ).bind(id),
@@ -436,6 +411,10 @@ const UserMailAccountsModule = {
             `SELECT enabled FROM user_mail_accounts WHERE id = ? AND user_id = ?`
         ).bind(id, user_id).first<{ enabled: number }>();
         if (!row) return c.text(msgs.AddressNotFoundMsg, 404);
+        const state = await lifecycleState(c.env.DB, id);
+        if (state === "deleting" || state === "purged") {
+            return c.json({ error: "account is being deleted" }, 409);
+        }
         await c.env.DB.prepare(
             `UPDATE user_mail_accounts SET enabled = ? WHERE id = ? AND user_id = ?`
         ).bind(row.enabled === 1 ? 0 : 1, id, user_id).run();
@@ -477,185 +456,10 @@ const UserMailAccountsModule = {
         return c.json(unsupportedMailAccountAction("sync", row.id), 501);
     },
 
-    /**
-     * 聚合器专用凭据拉取端点（/admin/unified/mail_accounts，x-admin-auth 保护）。
-     * 返回所有 enabled=1 的外部邮箱账号，**含解密后的明文凭据**——仅供聚合器
-     * 在内存中短时使用，绝不通过任何 user_api 端点返回。
-     */
-    exportForAggregator: async (c: Context<HonoCustomType>) => {
-        const { results } = await c.env.DB.prepare(
-            `SELECT id, user_id, source, host, port, username, cred_enc, protocol,
-                    folders_json, oauth_enc, use_ssl, pop3_host, pop3_port, pop3_ssl,
-                    pop3_use_stls, can_send, smtp_host, smtp_port, smtp_ssl, proxy_policy
-             FROM user_mail_accounts WHERE enabled = 1`
-        ).all<MailAccountRow>();
-        // 垃圾邮件目录（folder_type='spam'）一次读全表按账号分组：该表仅数十行，
-        // 避免每账号一次查询。目录可能尚未初始化（新库/未跑 migration）——缺失只
-        // 意味着退化为仅 INBOX，绝不能让凭据导出 500。
-        const spamByAccount = new Map<string, string[]>();
-        try {
-            const { results: spamRows } = await c.env.DB.prepare(
-                `SELECT mail_account_id, canonical_name FROM mail_account_folders
-                  WHERE folder_type = 'spam' AND canonical_name IS NOT NULL`
-            ).all<{ mail_account_id: string; canonical_name: string }>();
-            for (const row of spamRows || []) {
-                const list = spamByAccount.get(row.mail_account_id) ?? [];
-                list.push(row.canonical_name);
-                spamByAccount.set(row.mail_account_id, list);
-            }
-        } catch (e) {
-            console.error("load spam folders for aggregator export failed", e);
-        }
-        const out = [];
-        for (const r of results || []) {
-            let password: string;
-            let oauth: string | null = null;
-            try {
-                password = await decryptCred(c, r.cred_enc);
-            } catch (e) {
-                const message = boundedError(e, "cred decrypt failed");
-                console.error(`decrypt cred failed for account ${r.id}`, e);
-                try {
-                    await c.env.DB.prepare(
-                        `UPDATE user_mail_accounts SET last_error = ?, last_sync_at = ? WHERE id = ?`
-                    ).bind(message, Date.now(), r.id).run();
-                } catch (recordError) {
-                    console.error(`failed to record export error for account ${r.id}`, recordError);
-                }
-                continue;
-            }
-            if (r.oauth_enc) {
-                try {
-                    oauth = await decryptCred(c, r.oauth_enc);
-                } catch (e) {
-                    const message = boundedError(e, "oauth decrypt failed");
-                    console.error(`decrypt oauth failed for account ${r.id}`, e);
-                    try {
-                        await c.env.DB.prepare(
-                            `UPDATE user_mail_accounts SET last_error = ?, last_sync_at = ? WHERE id = ?`
-                        ).bind(message, Date.now(), r.id).run();
-                    } catch (recordError) {
-                        console.error(`failed to record export error for account ${r.id}`, recordError);
-                    }
-                    continue;
-                }
-            }
-            try {
-                out.push({
-                    id: r.id,
-                    source: r.source,
-                    host: r.host,
-                    port: r.port,
-                    username: r.username,
-                    password,
-                    protocol: r.protocol,
-                    // Export must use the same defensive parser as the user-facing
-                    // listing. A corrupt row must not make the whole batch 500.
-                    folders: withSpamFolders(safeFolders(r.folders_json),
-                                             spamByAccount.get(r.id) ?? []),
-                    use_ssl: r.use_ssl == null ? true : r.use_ssl === 1,
-                    pop3_host: r.pop3_host || null,
-                    pop3_port: r.pop3_port ?? null,
-                    pop3_ssl: r.pop3_ssl == null ? null : r.pop3_ssl === 1,
-                    pop3_use_stls: r.pop3_use_stls == null ? false : r.pop3_use_stls === 1,
-                    smtp_host: r.smtp_host || null,
-                    smtp_port: r.smtp_port ?? null,
-                    smtp_ssl: r.smtp_ssl == null ? true : r.smtp_ssl === 1,
-                    proxy_policy: r.proxy_policy || "auto",
-                    can_send: r.can_send === 1,
-                    oauth: oauth == null ? null : JSON.parse(oauth),
-                });
-            } catch (e) {
-                const message = boundedError(e, "oauth parse failed");
-                console.error(`parse oauth failed for account ${r.id}`, e);
-                try {
-                    await c.env.DB.prepare(
-                        `UPDATE user_mail_accounts SET last_error = ?, last_sync_at = ? WHERE id = ?`
-                    ).bind(message, Date.now(), r.id).run();
-                } catch (recordError) {
-                    console.error(`failed to record export error for account ${r.id}`, recordError);
-                }
-            }
-        }
-        return c.json({ accounts: out });
-    },
-
-    /**
-     * 聚合器 sync 回写端点（POST /admin/unified/mail_accounts/:id/status，x-admin-auth 保护）。
-     * 聚合器每轮 sync 后把 { synced, error } 回写：成功清空 last_error 并刷新 last_sync_at，
-     * 失败写入 last_error（如「IMAP 登录失败：-ERR Login fail」）。这是用户自助排障的闭环——
-     * 填错 app-password 时 UI 能直接看到原因，而不是邮件默默不出现。
-     */
-    reportStatus: async (c: Context<HonoCustomType>) => {
-        const { id } = c.req.param();
-        const body = await c.req.json().catch(() => ({})) as { error?: string };
-        const error = body.error ? String(body.error).slice(0, 200) : null;
-        // WHERE id = ? 即可：id 是 user_mail_accounts 的 PK（UUID，不可枚举），
-        // 且此端点已在 x-admin-auth 后。只更新 last_sync_at/last_error。
-        const { meta } = await c.env.DB.prepare(
-            `UPDATE user_mail_accounts SET last_sync_at = ?, last_error = ? WHERE id = ?`
-        ).bind(Date.now(), error, id).run();
-        const changes = (meta as { changes?: number })?.changes ?? 0;
-        if (changes === 0) return c.json({ error: "not found" }, 404);
-        return c.json({ success: true });
-    },
-
-    /**
-     * 聚合器 RT 轮换回写端点（POST /admin/unified/mail_accounts/:id/refresh_token，
-     * x-admin-auth 保护）。MSA/consumers 的 refresh_token 兑换即轮换：聚合器换到新
-     * RT 后必须回写，否则旧 RT 失效 = 账号永久失联（2026-09-11 烧卡事故根因）。
-     * 解密 oauth_enc → 更新 refresh_token 字段 → 重加密落 D1。非 OAuth 账号 400。
-     */
-    reportRefreshToken: async (c: Context<HonoCustomType>) => {
-        const { id } = c.req.param();
-        const msgs = i18n.getMessagesbyContext(c);
-        const body = await c.req.json().catch(() => ({})) as { refresh_token?: string };
-        const refreshToken = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
-        if (!refreshToken || refreshToken.length > 4096) {
-            return c.text(msgs.InvalidInputMsg, 400);
-        }
-        const row = await c.env.DB.prepare(
-            `SELECT oauth_enc FROM user_mail_accounts WHERE id = ?`
-        ).bind(id).first<{ oauth_enc: string | null }>();
-        if (!row) return c.json({ error: "not found" }, 404);
-        let oauthJson: string;
-        try {
-            const decrypted = row.oauth_enc ? await decryptCred(c, row.oauth_enc) : null;
-            const merged = mergeRotatedRefreshToken(decrypted, refreshToken);
-            if (!merged.ok) {
-                console.error(`refresh_token write-back rejected for ${id}: ${merged.reason}`);
-                return c.text(msgs.InvalidInputMsg, 400);
-            }
-            oauthJson = merged.oauthJson;
-        } catch (e) {
-            console.error(`decrypt oauth failed for refresh_token write-back ${id}`, e);
-            return c.text(msgs.InvalidInputMsg, 500);
-        }
-        const oauthEnc = await encryptCred(c, oauthJson);
-        await c.env.DB.prepare(
-            `UPDATE user_mail_accounts SET oauth_enc = ?, last_error = NULL WHERE id = ?`
-        ).bind(oauthEnc, id).run();
-        return c.json({ success: true });
-    },
-
-    /**
-     * 管理员发送开关（POST /admin/unified/mail_accounts/:id/can_send，
-     * x-admin-auth 保护）。外部账号凭据默认只读；仅管理员能显式把某账号的
-     * can_send 置 1，它才会出现在前端发件身份下拉、且聚合器才会为其建发送
-     * job（docs/send-mail-external-accounts.md §4 决策 4 / §8）。此端点独立于
-     * 用户自助 toggle（只切 enabled 同步开关），绝不把发送开关暴露给非管理员。
-     */
-    setCanSend: async (c: Context<HonoCustomType>) => {
-        const { id } = c.req.param();
-        const body = await c.req.json().catch(() => ({})) as { can_send?: unknown };
-        const canSend = body.can_send === true;
-        const { meta } = await c.env.DB.prepare(
-            `UPDATE user_mail_accounts SET can_send = ? WHERE id = ?`
-        ).bind(canSend ? 1 : 0, id).run();
-        const changes = (meta as { changes?: number })?.changes ?? 0;
-        if (changes === 0) return c.json({ error: "not found" }, 404);
-        return c.json({ success: true, can_send: canSend });
-    },
+    exportForAggregator,
+    reportStatus,
+    reportRefreshToken,
+    setCanSend,
 };
 
 export default UserMailAccountsModule;

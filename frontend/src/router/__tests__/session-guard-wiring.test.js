@@ -144,8 +144,8 @@ describe('session guard matches the credential each page actually uses', () => {
     it('the api wrapper behind a gated route stays inside /user_api', () => {
         // UserMailAccounts 把路径藏在 api/index.js 的 userMailAccounts 封装里，
         // 组件层扫不到；这里确认这些封装确实指向 /user_api。
-        const api = readFileSync(fileURLToPath(new URL('../../api/index.js', import.meta.url)), 'utf8')
-        const block = api.slice(api.indexOf('userMailAccounts: {'))
+        const api = readFileSync(fileURLToPath(new URL('../../api/mail_accounts.js', import.meta.url)), 'utf8')
+        const block = api.slice(api.indexOf('userMailAccounts'))
         const paths = [...block.matchAll(/siteClient\.(?:get|post|put|delete)\(\s*'([^']+)'/g)].map(m => m[1])
         expect(paths.length).toBeGreaterThan(0)
         for (const endpoint of paths) {

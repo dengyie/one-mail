@@ -195,3 +195,123 @@ test("attachment GC keeps referenced storage objects", async () => {
   // a deleted object has nothing left to clean up.
   assert.deepEqual(deletedGc, [key("1"), key("2"), key("3")]);
 });
+
+function outboundDb({ gcRows = [], pendingKeys = [], orphanRows = [] } = {}) {
+  const calls = [];
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          calls.push({ sql, params });
+          return {
+            all: async () => {
+              if (/FROM attachment_gc/.test(sql)) return { results: gcRows };
+              if (/created_at < \?/.test(sql)) return { results: orphanRows };
+              if (/consumed_at IS NULL/.test(sql)) {
+                return { results: pendingKeys.map(storage_key => ({ storage_key })) };
+              }
+              if (/json_each/.test(sql)) return { results: [] };
+              return { results: [] };
+            },
+            first: async () => null,
+            run: async () => ({ meta: { changes: 1 } }),
+          };
+        },
+      };
+    },
+    batch: async () => [],
+  };
+  return { db, calls };
+}
+
+test("pending outbound attachments are referenced and survive the GC grace window", async () => {
+  const liveKey = key("pending");
+  const { db, calls } = outboundDb({
+    gcRows: [{ storage_key: liveKey, updated_at: Date.now() - 2 * 60 * 60 * 1000 }],
+    pendingKeys: [liveKey],
+  });
+  const deleted = [];
+  deleteSink = deleted;
+  await cleanupReadEmails(storageEnv(db), 90, 1, 1);
+  assert.deepEqual(deleted, []);
+  const referenceScan = calls.find(call => /FROM outbound_attachments\s/.test(call.sql) && /consumed_at IS NULL/.test(call.sql));
+  assert.ok(referenceScan, "the reference scan must exclude consumed rows");
+  assert.deepEqual(referenceScan.params, [liveKey]);
+});
+
+test("unbound outbound attachments older than 48h are removed with their objects", async () => {
+  const oldKey = key("orphan");
+  const orphan = { id: "att-orphan", storage_key: oldKey };
+  const { db, calls } = outboundDb({ orphanRows: [orphan] });
+  const deleted = [];
+  deleteSink = deleted;
+  await cleanupReadEmails(storageEnv(db), 90, 1, 1);
+  assert.deepEqual(deleted, [oldKey.slice(8)]);
+  const scan = calls.find(call => /FROM outbound_attachments/.test(call.sql)
+    && /created_at < \?/.test(call.sql));
+  assert.ok(scan);
+  // Rows bound to a missing job (legacy pre-atomic states) are as abandoned as
+  // unbound uploads; terminal-job rows whose inline cleanup failed are swept too.
+  assert.match(scan.sql, /NOT EXISTS \(SELECT 1 FROM outbound_mail_jobs/);
+  assert.match(scan.sql, /j\.status IN \('succeeded', 'failed', 'unsupported'\)/);
+  assert.ok(scan.params[0] <= Date.now() - 48 * 60 * 60 * 1000);
+  assert.ok(calls.some(call => /DELETE FROM outbound_attachments/.test(call.sql) && call.params[0] === orphan.id));
+});
+
+function referenceScanDb({ referenceError, gcRows }) {
+  const calls = [];
+  const gcDeleted = [];
+  const objectDeletes = [];
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          calls.push({ sql, params });
+          return {
+            all: async () => {
+              if (/FROM attachment_gc/.test(sql)) return { results: gcRows };
+              // The outbound reference scan binds keys with `storage_key IN (...)`.
+              if (/storage_key IN \(/.test(sql)) throw referenceError;
+              return { results: [] };
+            },
+            first: async () => null,
+            run: async () => {
+              if (/DELETE FROM attachment_gc/.test(sql)) gcDeleted.push(params[0]);
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+    batch: async () => [],
+  };
+  return { db, calls, gcDeleted, objectDeletes };
+}
+
+test("a failing outbound reference scan skips the GC round and deletes nothing", async () => {
+  const liveKey = key("live");
+  const { db, gcDeleted } = referenceScanDb({
+    referenceError: new Error("D1 read unavailable"),
+    gcRows: [{ storage_key: liveKey, updated_at: Date.now() - 2 * 60 * 60 * 1000 }],
+  });
+  const deleted = [];
+  deleteSink = deleted;
+  await cleanupReadEmails(storageEnv(db), 90, 1, 1);
+  // Fail closed: the reference set is unknown, so neither the object nor the
+  // GC row that owns its cleanup may be removed.
+  assert.deepEqual(deleted, []);
+  assert.deepEqual(gcDeleted, []);
+});
+
+test("a shard without the outbound table keeps draining the primary GC set", async () => {
+  const gcKey = key("shard");
+  const { db, gcDeleted } = referenceScanDb({
+    referenceError: new Error("D1_ERROR: no such table: outbound_attachments: SQLITE_ERROR"),
+    gcRows: [{ storage_key: gcKey, updated_at: Date.now() - 2 * 60 * 60 * 1000 }],
+  });
+  const deleted = [];
+  deleteSink = deleted;
+  await cleanupReadEmails(storageEnv(db), 90, 1, 1);
+  assert.deepEqual(deleted, [gcKey.slice(8)]);
+  assert.deepEqual(gcDeleted, [gcKey]);
+});

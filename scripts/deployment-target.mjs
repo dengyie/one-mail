@@ -29,13 +29,28 @@ const MAX_PAGES = 5;
 
 /** Minimal TOML reading: the generated wrangler.toml only needs these keys. */
 export function parseWranglerToml(text) {
-    const firstSection = text.search(/^\[/m);
-    const prefix = firstSection === -1 ? text : text.slice(0, firstSection);
+    const stripped = text
+        .split(/\r?\n/)
+        .map((line) => {
+            let inQuotes = false;
+            let escaped = false;
+            for (let i = 0; i < line.length; i++) {
+                const ch = line[i];
+                if (escaped) { escaped = false; continue; }
+                if (ch === "\\" && inQuotes) { escaped = true; continue; }
+                if (ch === '"') { inQuotes = !inQuotes; continue; }
+                if (ch === "#" && !inQuotes) return line.slice(0, i);
+            }
+            return line;
+        })
+        .join("\n");
+    const firstSection = stripped.search(/^\[/m);
+    const prefix = firstSection === -1 ? stripped : stripped.slice(0, firstSection);
     const name = /\bname\s*=\s*"([^"]+)"/.exec(prefix)?.[1] ?? null;
     const accountId = /\baccount_id\s*=\s*"([^"]+)"/.exec(prefix)?.[1] ?? null;
 
     const databases = [];
-    for (const match of text.matchAll(/\[\[d1_databases\]\]([\s\S]*?)(?=\n\s*\[|$)/g)) {
+    for (const match of stripped.matchAll(/\[\[d1_databases\]\]([\s\S]*?)(?=\n\s*\[|$)/g)) {
         const block = match[1];
         databases.push({
             binding: /\bbinding\s*=\s*"([^"]+)"/.exec(block)?.[1] ?? null,
@@ -110,6 +125,9 @@ export async function resolveDeploymentTarget({ env = {}, tomlText, fetchImpl = 
             mismatches.push(scrub(`account_resolution: expected ${accountId}`));
         }
 
+        if (toml.databases.length === 0) {
+            mismatches.push("d1: no [[d1_databases]] binding found in wrangler.toml");
+        }
         for (const database of toml.databases) {
             const known = databases.find((item) => item.uuid === database.databaseId || item.id === database.databaseId);
             if (!database.databaseId) {
@@ -155,7 +173,13 @@ export async function resolveDeploymentTarget({ env = {}, tomlText, fetchImpl = 
 async function main() {
     const args = process.argv.slice(2);
     const tomlIndex = args.indexOf("--toml");
-    const tomlPath = resolve(ROOT, tomlIndex === -1 ? "worker/wrangler.toml" : args[tomlIndex + 1]);
+    const explicitToml = tomlIndex === -1 ? "worker/wrangler.toml" : args[tomlIndex + 1];
+    if (!explicitToml) {
+        console.error("Missing value after --toml");
+        process.exitCode = 2;
+        return;
+    }
+    const tomlPath = resolve(ROOT, explicitToml);
 
     let tomlText = "";
     try {
@@ -183,6 +207,6 @@ async function main() {
     }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
     await main();
 }

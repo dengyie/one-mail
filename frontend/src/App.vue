@@ -10,13 +10,13 @@ import { workspaceTheme } from './theme'
 import { useScopedI18n } from './i18n/app'
 import AppSidebar from './components/layout/AppSidebar.vue'
 import AppNavbar from './components/layout/AppNavbar.vue'
+import SiteAuthModal from './components/layout/SiteAuthModal.vue'
 import Footer from './views/Footer.vue';
-import { api } from './api'
 import { getNaiveLocaleConfig } from './i18n/naive-locale'
 import { DEFAULT_LOCALE, isSupportedLocale } from './i18n/utils'
 
 const {
-  isDark, loading, useSideMargin, telegramApp, isTelegram, openSettings
+  isDark, loading, useSideMargin, telegramApp, isTelegram
 } = useGlobalState()
 const adClient = import.meta.env.VITE_GOOGLE_AD_CLIENT;
 const adSlot = import.meta.env.VITE_GOOGLE_AD_SLOT;
@@ -48,13 +48,6 @@ if (adClient && adSlot) {
 }
 
 onMounted(async () => {
-  try {
-    await api.getUserSettings();
-    if (!openSettings.value.fetched) await api.getOpenSettings();
-  } catch (error) {
-    console.error(error);
-  }
-
   const token = import.meta.env.VITE_CF_WEB_ANALY_TOKEN;
 
   const exist = document.querySelector('script[src="https://static.cloudflareinsights.com/beacon.min.js"]') !== null
@@ -98,6 +91,7 @@ onMounted(async () => {
     <n-dialog-provider>
       <n-notification-provider container-style="margin-top: 60px;">
         <n-message-provider container-style="margin-top: 20px;">
+          <SiteAuthModal />
           <a class="skip-link" href="#workspace-main">{{ workspaceT('skipToContent') }}</a>
           <div class="app-shell">
             <div class="app-sidebar-container">

@@ -44,3 +44,8 @@ export type ApiPath =
   | "/external"
   | "/api/unified"
   | "/admin/unified";
+
+export * from "./providers.js";
+export * from "./attachments.js";
+export * from "./unified.js";
+export * from "./health.js";

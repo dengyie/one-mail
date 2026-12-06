@@ -76,7 +76,15 @@ const MAX_SUBJECT = 998;
 // Generous body ceiling (10 MiB) that still bounds memory in a Worker.
 const MAX_BODY = 10 * 1024 * 1024;
 
+// Attachment references are resolved against outbound_attachments after the
+// payload shape has been validated. The ceiling matches the enqueue contract:
+// at most 10 files and 15 MiB combined.
+export const MAX_OUTBOUND_ATTACHMENTS = 10;
+export const MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES = 15 * 1024 * 1024;
+
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** outbound_attachments.id is a generated uuid (crypto.randomUUID). */
+const ATTACHMENT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** emails.id is a generated uuid; 128 octets is its practical ceiling. */
 export const MAX_REPLY_TO_EMAIL_ID = 128;
 /** Gmail API threadId: unpadded lowercase hex. Decimal X-GM-THRID is converted once at IMAP ingest. */
@@ -117,6 +125,17 @@ export const forceGmailReplyRoute = (
     return { accountId: owner.id, payload: routed };
 };
 
+export type OutboundAttachmentRef = { id: string };
+
+/** Server-resolved attachment metadata stored in payload_json for the aggregator. */
+export type ResolvedOutboundAttachment = {
+    id: string;
+    name: string;
+    mime_type: string;
+    size: number;
+    storage_key: string;
+};
+
 export type OutboundPayload = {
     from_addr: string;
     from_name?: string;
@@ -131,6 +150,8 @@ export type OutboundPayload = {
     reply_to_email_id?: string;
     /** Gmail API threadId (unpadded lowercase hex). Never a decimal X-GM-THRID or an RFC Message-ID. */
     provider_thread_id?: string;
+    /** Client-supplied references only; metadata is resolved server-side at enqueue. */
+    attachments?: OutboundAttachmentRef[];
 };
 
 export type OutboundValidation =
@@ -165,6 +186,46 @@ const toRecord = (value: unknown): Record<string, unknown> | null => {
     }
     return null;
 };
+
+/**
+ * Attachment references are validated by shape only: node --test loads this
+ * module without a DB, so ownership/bound-job/metadata checks live in the
+ * enqueue path. Duplicate ids are rejected because they would make the
+ * "bound rows == referenced ids" check ambiguous.
+ */
+export const validateAttachmentRefs = (
+    value: unknown,
+): { ok: true; value: OutboundAttachmentRef[] } | { ok: false; reason: string } => {
+    if (value === undefined || value === null) {
+        return { ok: true, value: [] };
+    }
+    if (!Array.isArray(value)) {
+        return { ok: false, reason: "attachments must be an array" };
+    }
+    if (value.length > MAX_OUTBOUND_ATTACHMENTS) {
+        return { ok: false, reason: `at most ${MAX_OUTBOUND_ATTACHMENTS} attachments are allowed` };
+    }
+    const ids = new Set<string>();
+    for (const item of value) {
+        const row = toRecord(item);
+        if (!row || typeof row.id !== "string" || !ATTACHMENT_UUID_RE.test(row.id)) {
+            return { ok: false, reason: "each attachment must be an object with a uuid id" };
+        }
+        const id = row.id.toLowerCase();
+        if (ids.has(id)) {
+            return { ok: false, reason: "duplicate attachment id" };
+        }
+        ids.add(id);
+    }
+    return { ok: true, value: [...ids].map((id) => ({ id })) };
+};
+
+/**
+ * Known provider adapters that cannot attach files yet. Kept next to the
+ * provider taxonomy so the enqueue path and tests share one decision point.
+ */
+export const outboundProviderSupportsAttachments = (provider: string | null | undefined): boolean =>
+    provider !== "graph_outlook" && provider !== "agently";
 
 /**
  * Validate the client-shaped outbound send request. Never mutates input and
@@ -222,6 +283,10 @@ export const validateOutboundPayload = (input: unknown): OutboundValidation => {
     const gmailThreadId = provider_thread_id && GMAIL_THREAD_RE.test(provider_thread_id.toLowerCase())
         ? provider_thread_id.toLowerCase()
         : undefined;
+    const attachments = validateAttachmentRefs(record.attachments);
+    if (!attachments.ok) {
+        return { ok: false, reason: attachments.reason };
+    }
     return {
         ok: true,
         value: {
@@ -238,6 +303,7 @@ export const validateOutboundPayload = (input: unknown): OutboundValidation => {
             ...(references && references.length > 0 ? { references } : {}),
             ...(reply_to_email_id ? { reply_to_email_id } : {}),
             ...(gmailThreadId ? { provider_thread_id: gmailThreadId } : {}),
+            ...(attachments.value.length > 0 ? { attachments: attachments.value } : {}),
         },
     };
 };
@@ -265,6 +331,9 @@ export const computeOutboundRequestHash = async (input: {
         references: input.payload.references ?? [],
         reply_to_email_id: input.payload.reply_to_email_id ?? "",
         provider_thread_id: input.payload.provider_thread_id ?? "",
+        // Sorted so the hash only depends on the referenced set, not the order
+        // in which the client listed the attachments.
+        attachment_ids: (input.payload.attachments ?? []).map((attachment) => attachment.id).sort(),
     });
     const digest = await crypto.subtle.digest(
         "SHA-256",

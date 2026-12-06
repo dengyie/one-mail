@@ -125,3 +125,17 @@ test("a non-JSON response is reported, not thrown", async () => {
     assert.equal(result.ok, false);
     assert.match(result.error, /non-JSON/);
 });
+
+test("ignores commented TOML lines and flags missing d1_databases", async () => {
+    const commented = `# name = "wrong"\n# [[d1_databases]]\n# database_id = "bad"\nname = "one-mail"\n`;
+    const parsed = parseWranglerToml(commented);
+    assert.equal(parsed.name, "one-mail");
+    assert.equal(parsed.databases.length, 0);
+    const result = await resolveDeploymentTarget({
+        env: { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, CLOUDFLARE_API_TOKEN: "token" },
+        tomlText: commented,
+        fetchImpl: liveFetch(),
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.mismatches.join(" "), /no \[\[d1_databases\]\]/);
+});

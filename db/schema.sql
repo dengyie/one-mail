@@ -229,7 +229,6 @@ CREATE TABLE IF NOT EXISTS emails (
     delivered_to TEXT,
     alias_addr TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_emails_source ON emails(source);
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_account ON emails(account_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr ON emails(to_addr, received_at DESC);
@@ -239,12 +238,8 @@ CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
     ON emails(alias_addr COLLATE NOCASE, received_at DESC)
     WHERE alias_addr IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_order_received ON emails(COALESCE(internal_date, received_at) DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_account_sortkey
-    ON emails(account_id, COALESCE(internal_date, received_at) DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(is_read, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_star_received ON emails(is_starred, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_order_received ON emails(to_addr, COALESCE(internal_date, received_at) DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_read_received ON emails(to_addr, is_read, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_star_received ON emails(to_addr, is_starred, received_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
@@ -524,6 +519,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_mail_jobs_request_hash
 CREATE INDEX IF NOT EXISTS idx_outbound_mail_jobs_account
     ON outbound_mail_jobs(account_id, status, created_at);
 
+-- External-account pending attachments (mirrors
+-- db/2026-12-06-outbound-attachments.sql). Rows are created by the upload
+-- endpoint, bound to an outbound_mail_jobs row at enqueue time, and removed
+-- once the job reaches a terminal state.
+CREATE TABLE IF NOT EXISTS outbound_attachments (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  storage_key TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  job_id TEXT,
+  consumed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_attachments_user ON outbound_attachments(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_outbound_attachments_job ON outbound_attachments(job_id);
+CREATE INDEX IF NOT EXISTS idx_outbound_attachments_created ON outbound_attachments(created_at);
+CREATE INDEX IF NOT EXISTS idx_outbound_attachments_consumed
+    ON outbound_attachments(consumed_at) WHERE consumed_at IS NOT NULL;
+
 -- Gmail reply reroute idempotency (mirrors
 -- db/2026-10-29-gmail-reroute-idempotency.sql). Deliberately separate from
 -- send_mail_limit_reservations, which increments the domain send quota.
@@ -533,6 +549,20 @@ CREATE TABLE IF NOT EXISTS gmail_reroute_idempotency (
     job_id TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_gmail_reroute_idempotency_pending
+    ON gmail_reroute_idempotency(created_at)
+    WHERE job_id = '';
+
+CREATE TABLE IF NOT EXISTS mail_account_lifecycle (
+    account_id TEXT PRIMARY KEY,
+    user_id INTEGER,
+    username TEXT,
+    state TEXT NOT NULL CHECK (state IN ('deleting', 'purged')),
+    deleting_at INTEGER NOT NULL,
+    purged_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mail_account_lifecycle_user ON mail_account_lifecycle(user_id);
+CREATE INDEX IF NOT EXISTS idx_mail_account_lifecycle_state ON mail_account_lifecycle(state);
 
 -- Aggregator account health snapshot (mirrors
 -- db/2026-11-24-aggregator-account-health.sql). Covers static config.json

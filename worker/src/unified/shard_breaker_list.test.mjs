@@ -7,7 +7,8 @@ import ts from "typescript";
 // P4 熔断与统一收件箱列表路径的集成回归（自 federation.test.mjs 拆出，
 // 行数预算门）。harness 与 federation.test.mjs 同构：真实路由 + 扩展名
 // 解析钩子，只有外部边界打桩。
-const commonUrl = new URL("../common.ts", import.meta.url).href;
+const commonUrl = new URL("../core/list_query.ts", import.meta.url).href;
+const barrelCommonUrl = new URL("../common.ts", import.meta.url).href;
 const utilsUrl = new URL("../utils.ts", import.meta.url).href;
 const accountsUrl = new URL("../user_api/mail_accounts.ts", import.meta.url).href;
 const commonSource = (await import("node:fs")).readFileSync(new URL(commonUrl), "utf8");
@@ -25,7 +26,7 @@ const hooks = registerHooks({
     },
     load(url, context, next) {
         let source;
-        if (url === commonUrl) source = `const i18n = { getMessagesbyContext: () => ({}) }; const hideObjectFields=x=>x; export const commonGetUserRole=async()=>null; ${listSource}`;
+        if (url === barrelCommonUrl) source = `const i18n = { getMessagesbyContext: () => ({}) }; const hideObjectFields=x=>x; export const commonGetUserRole=async()=>null; ${listSource}`;
         if (url === utilsUrl) source = "export const checkIsAdmin=async()=>false;";
         if (url === accountsUrl) source = "export default {};";
         if (source === undefined) return next(url, context);

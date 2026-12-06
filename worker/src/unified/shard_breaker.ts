@@ -85,6 +85,7 @@ export const getShardBreakerModes = async (
     env: { KV?: KVNamespace, SHARD_BREAKER_DEGRADE_PCT?: unknown, SHARD_BREAKER_STALE_PCT?: unknown },
     shards: readonly ShardEndpoint[],
     nowMs: number = Date.now(),
+    signal?: AbortSignal,
 ): Promise<Map<string, BreakerMode>> => {
     const thresholds = resolveBreakerThresholds(env);
     const modes = new Map<string, BreakerMode>();
@@ -94,11 +95,12 @@ export const getShardBreakerModes = async (
         if (cached && cached.expiresAt > nowMs) modes.set(shard.id, cached.mode);
         else pending.push(shard);
     }
-    if (!pending.length) return modes;
+    if (!pending.length || signal?.aborted) return modes;
     const limits: ShardFetchOptions = {
         deadlineAtMs: performance.now() + SHARD_FETCH_TIMEOUT_MS,
         responseBudget: createShardResponseBudget(),
         maxBodyBytes: SHARD_LIST_MAX_BYTES,
+        signal,
     };
     const results = await fanOutShards<unknown>(pending, "/shard/quota", limits);
     for (let index = 0; index < pending.length; index++) {
@@ -106,11 +108,14 @@ export const getShardBreakerModes = async (
         const result = results[index];
         // fail-open：不可达 / payload 非法 / shard_id 不符 → normal，不缓存负面
         // 结论（下次窗口重试）。
-        const mode = result?.ok && isQuotaPct(result.data) && (result.data as { shard_id?: unknown }).shard_id === shard.id
+        const isValidQuota = result?.ok && isQuotaPct(result.data) && (result.data as { shard_id?: unknown }).shard_id === shard.id;
+        const mode = isValidQuota
             ? breakerStateFor((result.data as { rows_read_pct: number }).rows_read_pct, thresholds)
             : "normal";
         modes.set(shard.id, mode);
-        modeCache.set(shard.id, { expiresAt: nowMs + thresholds.stateTtlMs, mode });
+        if (isValidQuota) {
+            modeCache.set(shard.id, { expiresAt: nowMs + thresholds.stateTtlMs, mode });
+        }
     }
     return modes;
 };
@@ -146,8 +151,8 @@ export const snapshotFingerprint = (
 ): string => {
     const material = JSON.stringify([
         [...(scope.account_ids ?? [])].sort(), scope.sources,
-        rest.unread ?? null, rest.starred ?? null, rest.q ?? null,
-        rest.since ?? null, rest.until ?? null, rest.to_addr ?? null,
+        rest.unread ?? null, rest.starred ?? null, rest.has_attachments ?? null,
+        rest.q ?? null, rest.since ?? null, rest.until ?? null, rest.to_addr ?? null,
         pageSize, paging.cursor ?? null, paging.offset ?? null,
     ]);
     let hash = 0x811c9dc5;
@@ -197,6 +202,10 @@ export const saveShardSnapshot = async (
     if (!env.KV || !rows.length) return;
     const last = lastSnapshotWriteAt.get(key);
     if (last !== undefined && nowMs - last < SNAPSHOT_MIN_WRITE_INTERVAL_MS) return;
+    if (lastSnapshotWriteAt.size >= 500 && !lastSnapshotWriteAt.has(key)) {
+        const oldestKey = lastSnapshotWriteAt.keys().next().value;
+        if (oldestKey !== undefined) lastSnapshotWriteAt.delete(oldestKey);
+    }
     lastSnapshotWriteAt.set(key, nowMs);
     let kept = rows.slice();
     while (kept.length) {
@@ -233,12 +242,14 @@ export const planListShards = async (
     rest: Record<string, unknown>,
     pageSize: number,
     nowMs: number = Date.now(),
+    signal?: AbortSignal,
 ): Promise<ListShardPlan> => {
     const plan: ListShardPlan = { live: [], stale: [], countDisabled: new Set<string>() };
     if (!targets.length) return plan;
+    if (signal?.aborted) return { live: [...targets], stale: [], countDisabled: plan.countDisabled };
     let modes = new Map<string, BreakerMode>();
     try {
-        modes = await getShardBreakerModes(env, targets.map(target => target.shard), nowMs);
+        modes = await getShardBreakerModes(env, targets.map(target => target.shard), nowMs, signal);
     } catch {
         return { live: [...targets], stale: [], countDisabled: plan.countDisabled };
     }

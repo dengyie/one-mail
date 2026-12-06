@@ -31,7 +31,7 @@ export type AuditEntry = {
 };
 
 type HeaderReader = {
-    req: { header: (name: string) => string | undefined };
+    req?: { header?: (name: string) => string | undefined };
 };
 
 export function isSensitiveAuditKey(key: string): boolean {
@@ -83,15 +83,19 @@ export function sanitizeAuditDetail(
  * password header (no per-person identity) and a role-bearing user token.
  * We record the credential class rather than the secret itself.
  */
-export function resolveAuditActor(c: HeaderReader): string {
-    if (c.req.header("x-admin-auth")) return AUDIT_ACTOR_ADMIN_KEY;
-    if (c.req.header("x-user-access-token")) return AUDIT_ACTOR_ADMIN_TOKEN;
+export function resolveAuditActor(c: HeaderReader | undefined | null): string {
+    const header = typeof c?.req?.header === "function" ? c.req.header.bind(c.req) : null;
+    if (!header) return AUDIT_ACTOR_SYSTEM;
+    if (header("x-admin-auth")) return AUDIT_ACTOR_ADMIN_KEY;
+    if (header("x-user-access-token")) return AUDIT_ACTOR_ADMIN_TOKEN;
     return AUDIT_ACTOR_SYSTEM;
 }
 
-export function resolveAuditIp(c: HeaderReader): string | null {
-    const ip = c.req.header("cf-connecting-ip")
-        ?? c.req.header("x-forwarded-for")
+export function resolveAuditIp(c: HeaderReader | undefined | null): string | null {
+    const header = typeof c?.req?.header === "function" ? c.req.header.bind(c.req) : null;
+    if (!header) return null;
+    const ip = header("cf-connecting-ip")
+        ?? header("x-forwarded-for")
         ?? null;
     if (!ip) return null;
     const first = ip.split(",")[0].trim();

@@ -70,4 +70,34 @@ describe('email parser object URL lifecycle', () => {
     vi.stubGlobal('URL', {});
     expect(getDownloadEmlUrl('raw eml')).toBe('');
   });
+
+  it('falls back cleanly to PostalMime when mail-parser-wasm throws', async () => {
+    vi.resetModules();
+    vi.stubGlobal('Blob', class Blob {});
+    vi.doMock('mail-parser-wasm', () => ({
+      parse_message: () => {
+        throw new Error('wasm load failed');
+      },
+    }));
+    vi.doMock('postal-mime', () => ({
+      default: {
+        parse: async () => ({
+          messageId: '<fallback@example.com>',
+          from: { address: 'sender@example.com', name: 'Sender' },
+          subject: 'Fallback subject',
+          html: '<p>Fallback body</p>',
+          text: 'Fallback body',
+          attachments: [],
+        }),
+      },
+    }));
+    const { processItem: parseWithMocks } = await import('../email-parser');
+    const item = await parseWithMocks({ raw: 'raw-bytes', source: 'inbox' });
+    expect(item.subject).toBe('Fallback subject');
+    expect(item.message).toBe('<p>Fallback body</p>');
+    expect(item.source).toBe('Sender <sender@example.com>');
+    expect(item.messageId).toBe('<fallback@example.com>');
+    vi.doUnmock('mail-parser-wasm');
+    vi.doUnmock('postal-mime');
+  });
 });

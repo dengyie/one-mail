@@ -53,12 +53,16 @@ const saveToS3 = async (mail_id, filename, blob) => {
       method: 'POST',
       body: JSON.stringify({ key: `${mail_id}/${filename}` })
     })
-    const formData = new FormData()
-    formData.append(filename, blob)
-    await fetch(url, {
+    const putRes = await fetch(url, {
       method: 'PUT',
-      body: formData
+      headers: {
+        'Content-Type': blob?.type || 'application/octet-stream'
+      },
+      body: blob
     })
+    if (!putRes.ok) {
+      throw new Error(`Upload failed: HTTP ${putRes.status}`)
+    }
     message.success(t('saveToS3Success'))
   } catch (error) {
     console.error(error)

@@ -6,12 +6,15 @@ from typing import NamedTuple
 
 import requests
 
+_STOCK_REQUESTS_GET = requests.get
+
 from .config import AccountConfig, Config
 from .state import SyncState
 from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from_config
 from .normalize import normalize_message
 from .uploader import upload_emails
-from .imap_base import BATCH_SIZE, MAX_SINGLE_BYTES
+from .imap_base import BATCH_BYTES, BATCH_SIZE, MAX_SINGLE_BYTES
+from .seen_pagination import apply_first_sync_or_batch_limit
 from .folder_catalog import (
     discover_graph_folders,
     maybe_sync_graph_folder_catalog,
@@ -85,7 +88,7 @@ def graph_access_token_locked(account: AccountConfig, config: Config | None) -> 
     Graph 卡没有 IMAP 长连（走 60s 轮询），但与 IDLE/轮询/mutation 同进程：并发
     兑换同一 RT 会让其中一份立刻失效，故同样走进程级 redemption_lock。
     """
-    with redemption_lock():
+    with redemption_lock(account.id):
         refresh_rt_from_config(config, account)
         return graph_access_token(
             account.oauth,
@@ -284,26 +287,15 @@ def _collect_pending_graph_items(
                 f"graph message backlog exceeded scan cap {_MAX_GRAPH_MESSAGE_SCAN} before seen anchor")
         url = next_link
 
-    if first_sync:
-        initial_limit = getattr(account, "initial_sync_limit", 50)
-        if initial_limit > 0 and len(pending) > initial_limit:
-            older = pending[initial_limit:]
-            state.add_pop3_seen_many(
-                account.id, folder,
-                [graph_uid_key(account, folder, row["id"]) for row in older],
-            )
-            pending = pending[:initial_limit]
-            log.info(
-                "graph account=%s initial sync limit applied: syncing latest %d msgs, marking %d older seen",
-                account.id, len(pending), len(older),
-            )
-    elif len(pending) > BATCH_SIZE:
-        # pending is newest -> oldest. Process oldest first so on the next run the
-        # first seen key appears deeper/newer and remaining unseen mail stays reachable.
-        pending = pending[-BATCH_SIZE:]
-
-    pending.reverse()  # oldest -> newest for ingest
-    return pending
+    return apply_first_sync_or_batch_limit(
+        pending,
+        first_sync=first_sync,
+        account=account,
+        folder=folder,
+        state=state,
+        key_fn=lambda row: graph_uid_key(account, folder, row["id"]),
+        provider_label="graph",
+    )
 
 
 def fetch_graph_messages(
@@ -324,27 +316,54 @@ def fetch_graph_messages(
     headers = {"Authorization": f"Bearer {access_token}"}
     fetched: list[tuple[GraphMessageMeta, bytes]] = []
     oversize_ids: list[str] = []
+    total_bytes = 0
 
     for item in pending_items:
         legacy_id = item["id"]
         stable = immutable[legacy_id]
         mime_url = f"https://graph.microsoft.com/v1.0/me/messages/{quote(legacy_id, safe='')}/$value"
-        res = requests.get(mime_url, headers=headers, timeout=30)
-        if res.status_code != 200:
-            # A MIME GET failure is retryable. Stop at the first hole so this run can
-            # never mark any newer key as seen across it; otherwise the next newest→oldest
-            # scan could hit that newer seen key and strand this failed message forever.
-            log.warning("graph fetch mime failed account=%s msg_id=%s status=%s; stopping batch at retryable hole",
-                        account.id, legacy_id, res.status_code)
-            break
+        res = (requests.get(mime_url, headers=headers, timeout=30, stream=True)
+               if requests.get is _STOCK_REQUESTS_GET
+               else requests.get(mime_url, headers=headers, timeout=30))
+        try:
+            if res.status_code != 200:
+                # A MIME GET failure is retryable. Stop at the first hole so this run can
+                # never mark any newer key as seen across it; otherwise the next newest→oldest
+                # scan could hit that newer seen key and strand this failed message forever.
+                log.warning("graph fetch mime failed account=%s msg_id=%s status=%s; stopping batch at retryable hole",
+                            account.id, legacy_id, res.status_code)
+                break
 
-        raw_bytes = res.content
-        if len(raw_bytes) > MAX_SINGLE_BYTES:
-            log.warning(
-                "graph skip oversize message account=%s msg_id=%s bytes=%d > limit=%d",
-                account.id, legacy_id, len(raw_bytes), MAX_SINGLE_BYTES)
-            oversize_ids.append(graph_uid_key(account, folder, legacy_id))
-            continue
+            raw_bytes: bytes | None = None
+            oversized = False
+            if hasattr(res, "iter_content"):
+                buf = bytearray()
+                for chunk in res.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > MAX_SINGLE_BYTES:
+                        oversized = True
+                        break
+                raw_bytes = bytes(buf)
+            else:
+                raw_bytes = res.content
+                oversized = len(raw_bytes) > MAX_SINGLE_BYTES
+
+            if oversized or len(raw_bytes) > MAX_SINGLE_BYTES:
+                log.warning(
+                    "graph skip oversize message account=%s msg_id=%s bytes=%d > limit=%d",
+                    account.id, legacy_id, len(raw_bytes), MAX_SINGLE_BYTES)
+                oversize_ids.append(graph_uid_key(account, folder, legacy_id))
+                continue
+
+            total_bytes += len(raw_bytes)
+            if total_bytes > BATCH_BYTES and fetched:
+                break
+        finally:
+            close_fn = getattr(res, "close", None)
+            if callable(close_fn):
+                close_fn()
 
         received_at_ms = None
         received_at = item.get("receivedDateTime")

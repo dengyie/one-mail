@@ -8,6 +8,7 @@ const MIRROR_RECONCILE_BATCH_LIMIT = 100;
 const MIRROR_BASE_DELAY_MS = 60_000;
 const MIRROR_MAX_DELAY_MS = 6 * 60 * 60 * 1000;
 const MIRROR_LEASE_MS = 5 * 60 * 1000;
+const MAX_MIRROR_ATTEMPTS = 10;
 
 const changes = (result: D1Result<unknown>): number =>
     Number((result.meta as { changes?: number } | undefined)?.changes ?? 0);
@@ -160,8 +161,21 @@ export async function processUnifiedMirrorJobs(
         } catch (error) {
             const attempts = Number.isSafeInteger(row.attempts) && row.attempts >= 0
                 ? row.attempts + 1 : 1;
-            const delay = Math.min(MIRROR_MAX_DELAY_MS, MIRROR_BASE_DELAY_MS * (2 ** Math.min(attempts - 1, 9)));
             const errorType = error instanceof Error ? error.name.slice(0, 100) : "UnknownError";
+            if (attempts >= MAX_MIRROR_ATTEMPTS) {
+                await env.DB.batch([
+                    env.DB.prepare(
+                        `UPDATE raw_mails SET mirror_pending = 0 WHERE unified_id = ? AND mirror_pending = 1`,
+                    ).bind(row.unified_id),
+                    env.DB.prepare(
+                        `DELETE FROM unified_mirror_jobs WHERE unified_id = ? AND next_attempt_at = ?`,
+                    ).bind(row.job_unified_id, leaseUntil),
+                ]);
+                dropped++;
+                console.error("unified email mirror job exhausted max attempts and was dropped", { raw_mail_id: row.raw_mail_id, attempts, error_type: errorType });
+                continue;
+            }
+            const delay = Math.min(MIRROR_MAX_DELAY_MS, MIRROR_BASE_DELAY_MS * (2 ** Math.min(attempts - 1, 9)));
             await env.DB.prepare(
                 `UPDATE unified_mirror_jobs
                     SET attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ?

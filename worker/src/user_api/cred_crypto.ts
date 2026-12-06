@@ -9,8 +9,14 @@ import { Context } from "hono";
 //
 // 存储格式：base64(iv || ciphertext||tag)。iv 每次加密随机生成 12 字节。
 
-const b64encode = (bytes: Uint8Array): string =>
-    btoa(String.fromCharCode(...bytes));
+const b64encode = (bytes: Uint8Array): string => {
+    let bin = "";
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+};
 
 const b64decode = (str: string): Uint8Array => {
     const bin = atob(str);

@@ -10,12 +10,16 @@ route through the local SOCKS5 proxy when configured.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 import smtplib
 import ssl
 import time
+from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
 from email.message import EmailMessage
-from email.utils import formataddr, localtime, parsedate_to_datetime
+from email.utils import formataddr, localtime, make_msgid, parsedate_to_datetime
 
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
 from .config import AccountConfig
@@ -54,25 +58,13 @@ SENT_FOLDER_CANDIDATES: dict[str, list[str]] = {
 }
 
 
-class OutboundUnsupported(RuntimeError):
-    pass
-
-
-class OutboundIdentityError(RuntimeError):
-    """Terminal failure: account or credentials are misconfigured."""
-
-
-class OutboundSendError(RuntimeError):
-    """The provider rejected the send with a definite, non-retryable reason."""
-
-
-class OutboundOutcomeUnknown(RuntimeError):
-    """SMTP command was issued but its result is ambiguous (timeout/disconnect).
-    Reconciliation must run before this job can be retried or reported succeeded."""
-
-
-class ReconcileError(RuntimeError):
-    """Sent-folder reconciliation could not determine the outcome."""
+from .outbound_errors import (
+    OutboundIdentityError,
+    OutboundOutcomeUnknown,
+    OutboundSendError,
+    OutboundUnsupported,
+    ReconcileError,
+)
 
 
 def _resolve_smtp_endpoint(account: AccountConfig) -> tuple[str, int, bool]:
@@ -131,6 +123,14 @@ def _connect_smtp_starttls(host: str, port: int, timeout: float, proxy_policy: s
         ctx = ssl.create_default_context()
         client.starttls(context=ctx)
         client.ehlo_or_helo_if_needed()
+    elif str(host or "").strip().lower() not in ("127.0.0.1", "localhost", "::1"):
+        try:
+            client.quit()
+        except Exception:
+            pass
+        raise OutboundIdentityError(
+            f"SMTP server {host}:{port} does not support STARTTLS; refusing plaintext send"
+        )
     return client
 
 
@@ -151,8 +151,36 @@ def _single_header(value) -> str | None:
     return text
 
 
+# RFC 2045 token characters. Anything outside this set is not a valid MIME
+# type/subtype and falls back to application/octet-stream.
+_MIME_TOKEN_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+_FALLBACK_MIME = ("application", "octet-stream")
+
+
+def _split_mime_type(value) -> tuple[str, str]:
+    """Split a ``type/subtype`` pair into MIME-safe tokens or fall back."""
+    if isinstance(value, str):
+        maintype, separator, subtype = value.strip().partition("/")
+        if separator and _MIME_TOKEN_RE.fullmatch(maintype) and _MIME_TOKEN_RE.fullmatch(subtype):
+            return maintype.lower(), subtype.lower()
+    return _FALLBACK_MIME
+
+
+def _attachment_filename(value) -> str:
+    """Sanitised attachment filename; CR/LF can never become a header."""
+    return _single_header(value) or "attachment"
+
+
 def build_outbound_mime(payload: dict) -> EmailMessage:
     """Construct an RFC 5322 MIME message from the outbound job payload."""
+    # Safety valve for version skew: a newer Worker may enqueue attachments that
+    # an older aggregator never hydrated. Never let the send path silently drop
+    # files; fail the job as unsupported instead of sending an incomplete mail.
+    attachments = payload.get("attachments")
+    blobs = payload.get("_attachment_blobs")
+    if attachments and not (isinstance(blobs, list) and len(blobs) == len(attachments)):
+        raise OutboundUnsupported(
+            "outbound attachments are missing their hydrated bytes; refusing to send")
     msg = EmailMessage()
     msg["From"] = formataddr((
         payload.get("from_name") or "",
@@ -164,6 +192,14 @@ def build_outbound_mime(payload: dict) -> EmailMessage:
     ))
     msg["Subject"] = str(payload.get("subject") or "")
     msg["Date"] = localtime()
+    from_addr = str(payload.get("from_addr") or "").strip()
+    domain = from_addr.partition("@")[2] or None
+    idem_seed = payload.get("job_id") or payload.get("id") or payload.get("idempotency_key")
+    if isinstance(idem_seed, str) and idem_seed.strip():
+        digest = hashlib.sha256(idem_seed.strip().encode("utf-8")).hexdigest()[:24]
+        msg["Message-ID"] = f"<om-{digest}@{domain or 'one-mail.local'}>"
+    else:
+        msg["Message-ID"] = make_msgid(domain=domain)
     in_reply_to = _single_header(payload.get("in_reply_to"))
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
@@ -178,6 +214,21 @@ def build_outbound_mime(payload: dict) -> EmailMessage:
     content = payload.get("body_html") if is_html else (payload.get("body_text") or "")
     subtype = "html" if is_html else "plain"
     msg.set_content(content, subtype=subtype)
+    blobs = payload.get("_attachment_blobs")
+    if isinstance(blobs, list):
+        for blob in blobs:
+            if not isinstance(blob, dict):
+                continue
+            data = blob.get("data")
+            if not isinstance(data, (bytes, bytearray)):
+                raise ValueError("outbound attachment data must be bytes")
+            maintype, subtype = _split_mime_type(blob.get("mime_type"))
+            msg.add_attachment(
+                bytes(data),
+                maintype=maintype,
+                subtype=subtype,
+                filename=_attachment_filename(blob.get("name")),
+            )
     return msg
 
 
@@ -281,6 +332,51 @@ def _imap_client_for_account(account: AccountConfig, config):
     return factory(account)
 
 
+def _dec_header(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value).decode("utf-8", errors="replace")
+    else:
+        raw = str(value)
+    try:
+        return str(make_header(decode_header(raw)))
+    except Exception:
+        return raw
+
+
+def _internaldate_timestamp(value) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("ascii", errors="replace")
+    try:
+        return parsedate_to_datetime(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _envelope_matches_recipient(envelope, expected_to: str) -> bool:
+    to_addrs = getattr(envelope, "to", None)
+    if not to_addrs:
+        return True
+    target = expected_to.strip().lower()
+    if not target:
+        return True
+    for addr in to_addrs:
+        mailbox = getattr(addr, "mailbox", None)
+        host = getattr(addr, "host", None)
+        if mailbox and host:
+            mb = mailbox.decode("ascii", errors="ignore") if isinstance(mailbox, bytes) else str(mailbox)
+            ht = host.decode("ascii", errors="ignore") if isinstance(host, bytes) else str(host)
+            if f"{mb}@{ht}".strip().lower() == target:
+                return True
+    return False
+
+
 def reconcile_sent_folder(
     account: AccountConfig,
     payload: dict,
@@ -290,10 +386,10 @@ def reconcile_sent_folder(
 ) -> str | None:
     """Search the provider's Sent folder for a message matching this send request.
 
-    Looks for messages with the same subject line received within *window_seconds*
-    of now. When exactly one match is found, returns its provider message id.
-    When zero or multiple matches exist, the outcome stays unknown so the caller
-    can retry reconciliation rather than double-send or silently skip.
+    Looks for messages matching Message-ID or Subject + recipient within
+    *window_seconds* of now. When exactly one match is found, returns its
+    provider message id. When zero or multiple matches exist, the outcome stays
+    unknown so the caller can retry reconciliation rather than double-send.
 
     Raises ReconcileError when the search cannot complete (transient IMAP error).
     """
@@ -302,40 +398,45 @@ def reconcile_sent_folder(
         client = _imap_client_for_account(account, config)
         folder = _discover_sent_folder(account, client)
         client.select_folder(folder, readonly=True)
-        # Search for messages with this subject that arrived in the window.
-        # Prefer the Subject header (no charset) for broadest compatibility.
         subject = str(payload.get("subject") or "").strip()
-        criteria = ["SUBJECT", subject] if subject else ["ALL"]
-        recent_ids = client.search(criteria)
+        expected_to = str(payload.get("to_addr") or "").strip()
+        expected_msgid = str(payload.get("message_id") or "").strip()
+        since_date = (datetime.now(timezone.utc) - timedelta(days=1)).date()
+        # IMAP SEARCH defaults to US-ASCII on many servers (QQ/163/etc.); never emit
+        # raw non-ASCII SUBJECT criteria, and prefer exact ASCII Message-ID first.
+        recent_ids = []
+        if expected_msgid and expected_msgid.isascii():
+            recent_ids = client.search(["HEADER", "Message-ID", expected_msgid])
+        if not recent_ids:
+            recent_ids = client.search(["SINCE", since_date])
         if not recent_ids:
             return None
-        # Narrow by sent date: fetch INTERNALDATE for the most recent matches
-        # and keep only messages within the time window.
+        candidate_uids = sorted(recent_ids, key=int, reverse=True)[:20]
+        response = client.fetch(candidate_uids, ["INTERNALDATE", "ENVELOPE"])
         now = time.time()
         matches = []
-        for uid in sorted(recent_ids, key=int, reverse=True):
-            response = client.fetch([uid], ["INTERNALDATE", "ENVELOPE"])
+        for uid in candidate_uids:
             data = response.get(uid, {})
-            internaldate = data.get(b"INTERNALDATE")
-            if internaldate is not None and isinstance(internaldate, bytes):
-                internaldate = internaldate.decode("ascii", errors="replace")
-            if internaldate is not None:
-                try:
-                    ts = parsedate_to_datetime(internaldate).timestamp()
-                except (TypeError, ValueError):
+            ts = _internaldate_timestamp(data.get(b"INTERNALDATE"))
+            if ts is None or abs(now - ts) > window_seconds:
+                continue
+            envelope = data.get(b"ENVELOPE", b"")
+            if hasattr(envelope, "subject"):
+                if not _envelope_matches_recipient(envelope, expected_to):
                     continue
-                if abs(now - ts) <= window_seconds:
-                    # Exact subject match after the time filter.
-                    envelope = data.get(b"ENVELOPE", b"")
-                    if envelope and isinstance(envelope, bytes):
-                        envelope = envelope.decode("ascii", errors="replace")
-                    if subject.lower() in str(envelope).lower():
-                        matches.append((uid, internaldate))
+                env_subject = _dec_header(getattr(envelope, "subject", ""))
+                if subject and env_subject.strip().lower() != subject.lower():
+                    continue
+                matches.append(uid)
+            else:
+                decoded = _dec_header(envelope)
+                if subject.lower() in decoded.lower():
+                    matches.append(uid)
             if len(matches) >= 2:
                 break  # ambiguous — stop early
         if len(matches) == 1:
-            return str(matches[0][0])
-    except (IMAPClientError, OSError, IMAPClientAbortError) as error:
+            return str(matches[0])
+    except (IMAPClientError, OSError, IMAPClientAbortError, UnicodeEncodeError) as error:
         raise ReconcileError(
             f"Sent folder reconciliation failed for {account.id}: {error}") from error
     finally:

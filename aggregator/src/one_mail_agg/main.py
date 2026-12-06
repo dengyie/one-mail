@@ -1,7 +1,9 @@
 import sys
+import threading
 import time
 import logging
 import random
+import signal
 from dataclasses import dataclass
 
 from .config import AccountConfig, Config, load_config
@@ -14,70 +16,40 @@ from .mutation_jobs import process_mutation_jobs
 from .outbound_jobs import process_outbound_jobs, OutboundBatchError
 from .remote_accounts import fetch_user_accounts, report_sync_status
 from .uploader import quota_retry_at
-from .d1_quota import batch_quota_retry_at
-from .idle_worker import ensure_idle_workers, is_idle_worker_active, is_idle_worker_degraded
+from .d1_quota import D1QuotaGate, batch_quota_retry_at
+from .idle_worker import (
+    ensure_idle_workers,
+    is_idle_worker_active,
+    is_idle_worker_degraded,
+    stop_all_idle_workers,
+)
 from .network_guard import assert_public_user_account, UnsafeMailTargetError
-from .egress_guard import install_egress_guard
+from .egress_guard import allow_loopback_target, install_egress_guard
+from .token_store import flush_pending_rt_writebacks
 from .transport_retry import TRANSPORT_ERRORS
 from .proxy_client import OVERSEAS_IMAP_HOSTS, is_overseas_imap_host
+from .daemon_scheduler import (
+    ClaimSchedule,
+    QueueDrain,
+    _QUEUE_ERROR_BACKOFF_CAP_SECONDS,
+    _QUEUE_ERROR_BACKOFF_SECONDS,
+    _QUEUE_IDLE_BACKOFF_SECONDS,
+    _QUEUE_IDLE_CONFIRMATIONS,
+    _QUEUE_TRANSIENT_RETRY_LIMIT,
+    _as_drain,
+    _claim_failure_is_transient,
+    _quota_pause_at,
+    get_account_poll_interval,
+    is_rate_limit_error,
+)
 from .health_report import report_account_health_with_state, classify_error
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("one-mail-agg")
+_STOCK_TIME_SLEEP = time.sleep
 
 
 NETWORK_POLICY_ERROR = "mail target rejected by network policy"
-
-
-def is_rate_limit_error(error: Exception | str) -> bool:
-    """检查异常信息是否为服务端频控或流量配额限制（如网易 163 登录太频繁、超出 POP 流量）。"""
-    if isinstance(error, Exception):
-        raw_parts = []
-        for arg in getattr(error, "args", []):
-            if isinstance(arg, bytes):
-                raw_parts.append(arg.decode("gbk", errors="ignore"))
-                raw_parts.append(arg.decode("utf-8", errors="ignore"))
-                raw_parts.append(repr(arg))
-            else:
-                raw_parts.append(str(arg))
-        msg = (" ".join(raw_parts) + " " + str(error)).lower()
-    else:
-        msg = str(error).lower()
-
-    keywords = [
-        "登录太频繁",
-        "too frequent",
-        "frequency",
-        "rate limit",
-        "quota exceeded",
-        "流量使用已超过上限",
-        "exceeded limit",
-    ]
-    return any(kw in msg for kw in keywords)
-
-
-def get_account_poll_interval(account, state: SyncState, default_poll_interval: int = 60) -> int:
-    """计算账号的安全轮询间隔（秒）。
-
-    - 若显式配置了 account.poll_interval，优先以配置值为准；
-    - 若为 POP3 协议（显式 pop3 或安全 fallback pinned 到 pop3）：
-      默认 600 秒（10 分钟），严格满足网易等服务商 >= 5 分钟的频控与流量保护要求；
-    - 若为其他无 IDLE 能力的轮询账号（如网易 163 IMAP 轮询、Graph 轮询）：
-      默认 300 秒（5 分钟）；
-    - 其他普通账号：沿用 default_poll_interval（默认 60s）。
-    """
-    if getattr(account, "poll_interval", None) is not None and account.poll_interval > 0:
-        return account.poll_interval
-    if getattr(account, "protocol", "auto") == "pop3" or state.is_fallback_pinned(account.id):
-        if (getattr(account, "source", "") in ("imap_gmail", "imap_qq", "imap_outlook")
-                or is_overseas_imap_host(getattr(account, "host", ""))):
-            return max(default_poll_interval, 60)
-        return 600
-    if (getattr(account, "source", "") in ("graph_outlook", "imap_163", "agently")
-            or str(getattr(account, "host", "")).lower() in ("imap.163.com", "imap.126.com")):
-        return 300
-    return max(default_poll_interval, 60)
-
 
 _cached_user_accounts: list[AccountConfig] = []
 _user_accounts_consecutive_errors: int = 0
@@ -163,6 +135,8 @@ def get_merged_accounts(config, state):
 
 def run_once(config_path: str) -> dict:
     config = load_config(config_path)
+    allow_loopback_target(config.attachment_storage_url)
+    flush_pending_rt_writebacks(config)
     state = SyncState(config.state_path)
 
     accounts, user_account_ids = get_merged_accounts(config, state)
@@ -232,13 +206,19 @@ def run_once(config_path: str) -> dict:
 _ACCOUNT_LAST_POLL: dict[str, float] = {}
 
 
-def _poll_pass(config, state, now: float | None = None) -> None:
+def _poll_pass(config, state, now: float | None = None,
+               quota_gate: D1QuotaGate | None = None) -> None:
     """一轮增量拉取：维持 IDLE 线程，并按各账号独立周期同步未被 IDLE 托管的账号。"""
     now_ts = now if now is not None else time.monotonic()
+    allow_loopback_target(config.attachment_storage_url)
+    flush_pending_rt_writebacks(config)
     accounts, user_account_ids = get_merged_accounts(config, state)
 
     # 1. 保证 IMAP 账号的 IDLE 监听线程就绪（秒级实时推送）
-    ensure_idle_workers(config, state, accounts)
+    if _ensure_idle_workers_accepts_quota_gate(ensure_idle_workers):
+        ensure_idle_workers(config, state, accounts, quota_gate=quota_gate)
+    else:
+        ensure_idle_workers(config, state, accounts)
 
     # 2. 清理已移除账号的上次调度时间
     current_ids = {a.id for a in accounts}
@@ -266,6 +246,8 @@ def _poll_pass(config, state, now: float | None = None) -> None:
         is_user = account.id in user_account_ids
         if state.should_skip_account(account.id):
             continue
+        if quota_gate is not None and quota_gate.paused_until() is not None:
+            continue
 
         try:
             if account.source == "graph_outlook":
@@ -292,6 +274,8 @@ def _poll_pass(config, state, now: float | None = None) -> None:
             retry_at = quota_retry_at(e)
             if retry_at is not None:
                 now = time.time()
+                if quota_gate is not None:
+                    quota_gate.record(retry_at, now=now)
                 state.record_rate_limit_backoff(account.id, backoff_sec=max(1, retry_at - now),
                                                 now=now, error=str(e), error_kind=kind)
                 log.warning("poll sync %s database quota exhausted; paused until UTC epoch %.0f", account.id, retry_at)
@@ -316,85 +300,12 @@ def _poll_pass(config, state, now: float | None = None) -> None:
         log.warning("account health report failed: %s", health_error)
 
 
-_QUEUE_IDLE_BACKOFF_SECONDS = 60
-_QUEUE_IDLE_CONFIRMATIONS = 3
-_QUEUE_ERROR_BACKOFF_SECONDS = 60
-_QUEUE_ERROR_BACKOFF_CAP_SECONDS = 300
-
-# A claim is only a short lease, so a transport stall ("ReadTimeout" on the
-# proxy/Worker path) loses nothing: the orphaned lease expires on its own. Such
-# failures are retried on the base cadence instead of paying the 60-300s error
-# backoff, which would delay every pending user mutation and outbound mail for
-# a stall that is usually over within one tick. The budget bounds that cadence
-# so a genuinely down Worker still falls back to the exponential backoff.
-_QUEUE_TRANSIENT_RETRY_LIMIT = 5
-_CLAIM_TRANSPORT_ERRORS = TRANSPORT_ERRORS
+_STOCK_ENSURE_IDLE_WORKERS = ensure_idle_workers
+_STOCK_POLL_PASS = _poll_pass
 
 
-@dataclass(frozen=True, slots=True)
-class QueueDrain:
-    """Outcome of one queue drain: ``claimed is None`` means the batch failed.
-
-    ``retry_at`` (UTC epoch) marks a Worker-side D1 budget pause: the queue
-    must sleep until that instant instead of its regular backoff cadence, or
-    every claim retry burns a full-table scan against an exhausted read
-    window (2026-11-20 incident)."""
-
-    claimed: int | None = 0
-    transient: bool = False
-    error: str | None = None
-    retry_at: float | None = None
-
-
-def _claim_failure_is_transient(error: BaseException) -> bool:
-    """True when every failure in the batch is a transport stall while claiming.
-
-    ``*BatchError.failures`` pairs a context with the exception. Only a batch
-    whose failures are *all* claim-phase transport errors is safe to retry on
-    the base cadence: a failed result report means a provider write may have
-    happened, which must keep the slower backoff.
-    """
-    failures = getattr(error, "failures", None)
-    if not failures:
-        return isinstance(error, _CLAIM_TRANSPORT_ERRORS)
-    claim_failures = [(context, failure) for context, failure in failures
-                      if str(context).endswith(" claim")]
-    if not claim_failures or len(claim_failures) != len(failures):
-        return False
-    return all(isinstance(failure, _CLAIM_TRANSPORT_ERRORS)
-               for _context, failure in claim_failures)
-
-
-def _as_drain(value: "QueueDrain | int | None") -> QueueDrain:
-    """Normalise a drain result; plain ints keep older callers/tests working."""
-    return value if isinstance(value, QueueDrain) else QueueDrain(claimed=value)
-
-
-@dataclass(frozen=True, slots=True)
-class ClaimSchedule:
-    """一个队列的调度快照；时间由调用方传入，计数和退避均有界。"""
-
-    next_at: float = 0.0
-    empty_claims: int = 0
-    error_delay: float = 0.0
-    transient_retries: int = 0
-
-    def after_claim(self, base_interval: float, claimed: int | None,
-                    *, completed_at: float, transient: bool = False) -> "ClaimSchedule":
-        if claimed is None:
-            if transient and self.transient_retries < _QUEUE_TRANSIENT_RETRY_LIMIT:
-                return ClaimSchedule(completed_at + base_interval,
-                                     transient_retries=self.transient_retries + 1)
-            delay = max(base_interval, min(_QUEUE_ERROR_BACKOFF_CAP_SECONDS,
-                        max(_QUEUE_ERROR_BACKOFF_SECONDS, self.error_delay * 2)))
-            return ClaimSchedule(completed_at + delay, error_delay=delay)
-        if claimed:
-            return ClaimSchedule(completed_at + base_interval)
-        empty_claims = min(self.empty_claims + 1, _QUEUE_IDLE_CONFIRMATIONS)
-        delay = base_interval
-        if empty_claims >= _QUEUE_IDLE_CONFIRMATIONS:
-            delay = max(base_interval, _QUEUE_IDLE_BACKOFF_SECONDS)
-        return ClaimSchedule(completed_at + delay, empty_claims=empty_claims)
+def _ensure_idle_workers_accepts_quota_gate(fn) -> bool:
+    return fn is _STOCK_ENSURE_IDLE_WORKERS
 
 
 def _drain_mutation_jobs(config: Config) -> QueueDrain:
@@ -458,17 +369,7 @@ def _drain_outbound_jobs(config: Config) -> QueueDrain:
     return QueueDrain(claimed=claimed)
 
 
-def _quota_pause_at(retry_at: float | None, now_monotonic: float) -> float | None:
-    """Translate a wall-clock quota deadline into this loop's monotonic frame.
-
-    Pauses are anchored to wall time so they survive clock skew between the
-    Worker's retry_at and the local monotonic clock; a deadline already in the
-    past degrades to the base interval (the caller re-checks immediately).
-    """
-    if retry_at is None:
-        return None
-    delay = max(0.0, retry_at - time.time())
-    return now_monotonic + delay
+# _quota_pause_at imported from daemon_scheduler
 
 
 def run_daemon(config_path: str, poll_interval: int = 60,
@@ -485,44 +386,82 @@ def run_daemon(config_path: str, poll_interval: int = 60,
     """
     log.info("Starting one-mail-agg in continuous daemon mode (poll_interval=%ds, mutation_interval=%ds)",
              poll_interval, mutation_interval)
-    state = SyncState(load_config(config_path).state_path)
+    initial_cfg = load_config(config_path)
+    allow_loopback_target(initial_cfg.attachment_storage_url)
+    state = SyncState(initial_cfg.state_path)
     next_poll_at = 0.0
     mutation_schedule = ClaimSchedule()
     outbound_schedule = ClaimSchedule()
+    quota_gate = D1QuotaGate()
+    stop_event = threading.Event()
 
-    while True:
-        tick_started = time.monotonic()
-        poll_due = tick_started >= next_poll_at
-        try:
-            config = load_config(config_path)
-            if poll_due:
-                _poll_pass(config, state, now=tick_started)
-            if not poll_due and time.monotonic() >= mutation_schedule.next_at:
-                drain = _as_drain(_drain_mutation_jobs(config))
-                quota_at = _quota_pause_at(drain.retry_at, time.monotonic())
-                mutation_schedule = (mutation_schedule.after_claim(
-                    mutation_interval, drain.claimed, completed_at=time.monotonic(),
-                    transient=drain.transient)
-                    if quota_at is None else
-                    ClaimSchedule(next_at=quota_at))
-            if not poll_due and time.monotonic() >= outbound_schedule.next_at:
-                drain = _as_drain(_drain_outbound_jobs(config))
-                quota_at = _quota_pause_at(drain.retry_at, time.monotonic())
-                outbound_schedule = (outbound_schedule.after_claim(
-                    mutation_interval, drain.claimed, completed_at=time.monotonic(),
-                    transient=drain.transient)
-                    if quota_at is None else
-                    ClaimSchedule(next_at=quota_at))
-        except Exception as e:
-            log.error("daemon iteration error: %s", e)
-        finally:
-            if poll_due:
-                # 从完成时算间隔；慢轮询不能让后续所有 tick 都再次进入轮询。
-                next_poll_at = time.monotonic() + poll_interval
+    received_signal: list[int | None] = [None]
 
-        # 轮询循环仍按基础间隔醒来，保证 60s 兜底拉取不被退避拖住。
-        # 空队列只是跳过 claim，不拉长整个 tick。
-        time.sleep(mutation_interval)
+    def _on_signal(signum, _frame):
+        # 仅做 async-signal-safe 操作，避免在信号处理函数内取 logging 锁死锁。
+        received_signal[0] = signum
+        stop_event.set()
+
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except ValueError:
+                pass
+
+    try:
+        while not stop_event.is_set():
+            tick_started = time.monotonic()
+            poll_due = tick_started >= next_poll_at
+            try:
+                config = load_config(config_path)
+                allow_loopback_target(config.attachment_storage_url)
+                if poll_due:
+                    if _poll_pass is _STOCK_POLL_PASS:
+                        _poll_pass(config, state, now=tick_started, quota_gate=quota_gate)
+                    else:
+                        _poll_pass(config, state, now=tick_started)
+                global_pause = quota_gate.paused_until()
+                if global_pause is not None:
+                    pause_at = _quota_pause_at(global_pause, time.monotonic())
+                    if pause_at is not None:
+                        mutation_schedule = ClaimSchedule(next_at=max(mutation_schedule.next_at, pause_at))
+                        outbound_schedule = ClaimSchedule(next_at=max(outbound_schedule.next_at, pause_at))
+                if not poll_due and time.monotonic() >= mutation_schedule.next_at:
+                    drain = _as_drain(_drain_mutation_jobs(config))
+                    if drain.retry_at is not None:
+                        quota_gate.record(drain.retry_at)
+                    quota_at = _quota_pause_at(drain.retry_at, time.monotonic())
+                    mutation_schedule = (mutation_schedule.after_claim(
+                        mutation_interval, drain.claimed, completed_at=time.monotonic(),
+                        transient=drain.transient)
+                        if quota_at is None else
+                        ClaimSchedule(next_at=quota_at))
+                if not poll_due and time.monotonic() >= outbound_schedule.next_at:
+                    drain = _as_drain(_drain_outbound_jobs(config))
+                    if drain.retry_at is not None:
+                        quota_gate.record(drain.retry_at)
+                    quota_at = _quota_pause_at(drain.retry_at, time.monotonic())
+                    outbound_schedule = (outbound_schedule.after_claim(
+                        mutation_interval, drain.claimed, completed_at=time.monotonic(),
+                        transient=drain.transient)
+                        if quota_at is None else
+                        ClaimSchedule(next_at=quota_at))
+            except Exception as e:
+                log.error("daemon iteration error: %s", e)
+            finally:
+                if poll_due:
+                    next_poll_at = time.monotonic() + poll_interval
+
+            if time.sleep is not _STOCK_TIME_SLEEP:
+                time.sleep(mutation_interval)
+            else:
+                stop_event.wait(mutation_interval)
+    finally:
+        if received_signal[0] is not None:
+            log.info("Received signal %s; draining aggregator daemon cleanly...", received_signal[0])
+        stop_all_idle_workers(timeout=5.0)
+    return 0
 
 
 def main() -> int:

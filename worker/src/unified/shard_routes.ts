@@ -26,10 +26,12 @@ import { chunkValues, SHARD_ACCOUNT_BIND_CHUNK } from "./shard_merge.ts";
 import { downloadAttachment, uploadAttachment } from "./attachment_routes.ts";
 import { publicAttachmentJson } from "./attachments.ts";
 import { shardAliasBackfill } from "./alias_backfill.ts";
+import { ensureAccountLifecycleTable } from "./account_lifecycle_schema.ts";
 
 export type ShardListDto = {
     account_ids?: unknown;
     source?: string; unread?: string; starred?: string; q?: string;
+    has_attachments?: string;
     since?: string; until?: string; to_addr?: string;
     limit?: number; offset?: number; cursor?: string; with_count?: number | string;
 };
@@ -87,7 +89,7 @@ shard.use("/shard/*", async (c, next) => {
         };
         // Empty whitelist means unrestricted in legacy API-key helpers: deny explicitly.
         if (scope.account_ids?.length === 0 || scope.sources?.length === 0) {
-            if (rowPath) return c.json({ error: "forbidden" }, 403);
+            if (rowPath || attachmentDownloadPath || attachmentUploadPath) return c.json({ error: "forbidden" }, 403);
             if (c.req.path === "/shard/meta") return c.json({ sources: [], accounts: [], mailboxes: [], to_addrs: [], aliases: [] });
             if (c.req.path === "/shard/count") return c.json({ count: 0 });
             if (c.req.path === "/shard/stats") return c.json({ count: 0, unread: 0 });
@@ -134,7 +136,7 @@ shard.post("/shard/schema/initialize", async (c) => {
 shard.post("/shard/emails", async (c) => {
     const body = await readDto<ShardListDto>(c);
     if (!body) return c.json({ error: "JSON object required" }, 400);
-    for (const field of ["source", "unread", "starred", "q", "since", "until", "to_addr", "cursor"] as const) {
+    for (const field of ["source", "unread", "starred", "has_attachments", "q", "since", "until", "to_addr", "cursor"] as const) {
         if (body[field] !== undefined && typeof body[field] !== "string") {
             return c.json({ error: `invalid ${field}` }, 400);
         }
@@ -151,6 +153,7 @@ shard.post("/shard/emails", async (c) => {
         source: body.source,
         unread: body.unread,
         starred: body.starred,
+        has_attachments: body.has_attachments,
         q: body.q,
         since: body.since,
         until: body.until,
@@ -240,6 +243,7 @@ shard.post("/shard/accounts/purge", async (c) => {
         return c.json({ error: "account_ids required" }, 400);
     }
     const jsonIds = JSON.stringify(accountIds);
+    await ensureAccountLifecycleTable(c.env.DB);
     const results = await c.env.DB.batch([
         c.env.DB.prepare(`DELETE FROM mail_mutation_jobs WHERE account_id IN (SELECT value FROM json_each(?))`).bind(jsonIds),
         c.env.DB.prepare(`DELETE FROM mail_account_folders WHERE mail_account_id IN (SELECT value FROM json_each(?))`).bind(jsonIds),

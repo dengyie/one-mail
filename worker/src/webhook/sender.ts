@@ -32,16 +32,12 @@ export const isValidWebhookHeaders = (raw: unknown): boolean => {
 export async function sendWebhook(
     settings: WebhookSettings, formatMap: WebhookMail
 ): Promise<{ success: boolean, message?: string }> {
-    // send webhook
-    let body = settings.body;
-    for (const key of Object.keys(formatMap)) {
-        body = body.replace(
-            new RegExp(`\\$\\{${key}\\}`, "g"),
-            JSON.stringify(
-                formatMap[key as keyof WebhookMail]
-            ).replace(/^"(.*)"$/, '$1')
-        );
-    }
+    // Single-pass template replacement prevents earlier fields (e.g. subject)
+    // containing `${raw}` or `$&` from triggering second-order expansion.
+    const body = settings.body.replace(/\$\{([A-Za-z0-9_]+)\}/g, (match, key) => {
+        if (!Object.hasOwn(formatMap, key)) return match;
+        return JSON.stringify(formatMap[key as keyof WebhookMail]).replace(/^"(.*)"$/, "$1");
+    });
     // I7d webhook SSRF 防护：URL 由 admin 或 allow-list 内用户可配，若指向
     // 169.254.169.254/内网等地址即可做 SSRF。Workers 无 dns/net 模块，fetch 时
     // 的 DNS-rebinding 无法全拦——这里做静态 best-effort 校验（拒私有/回环/元数据），
@@ -70,6 +66,7 @@ export async function sendWebhook(
         method: settings.method,
         headers,
         body: body,
+        redirect: "manual",
         // AbortSignal.timeout exists in workerd and Node 18+; guard so an older
         // runtime degrades to the previous unbounded behaviour instead of throwing.
         ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
@@ -77,8 +74,7 @@ export async function sendWebhook(
             : {}),
     });
     if (!response.ok) {
-        console.log("send webhook error", settings.url, settings.method, settings.headers, body);
-        console.log("send webhook error", response.status, response.statusText);
+        console.warn("send webhook error", { url: settings.url, method: settings.method, status: response.status });
         return { success: false, message: `send webhook error: ${response.status} ${response.statusText}` };
     }
     return { success: true }

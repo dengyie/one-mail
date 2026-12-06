@@ -113,6 +113,16 @@ def _maybe_send_id(client, account) -> None:
         log.warning("IMAP ID command failed for %s: %s", getattr(account, "host", ""), e)
 
 
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("SOCKS5 proxy closed connection mid-handshake")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def create_socks5_socket(
     proxy_host: str,
     proxy_port: int,
@@ -122,30 +132,45 @@ def create_socks5_socket(
 ) -> socket.socket:
     """创建经由 SOCKS5 代理建立的底层 TCP socket（支持域名端解析）。"""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    if isinstance(timeout, (int, float)):
-        s.settimeout(timeout)
-    s.connect((proxy_host, proxy_port))
+    try:
+        if isinstance(timeout, (int, float)):
+            s.settimeout(timeout)
+        s.connect((proxy_host, proxy_port))
 
-    # 1. 协商版本与认证方法：无密码
-    s.sendall(b"\x05\x01\x00")
-    resp = s.recv(2)
-    if len(resp) < 2 or resp[0] != 5 or resp[1] != 0:
-        s.close()
-        raise ConnectionError(f"SOCKS5 proxy {proxy_host}:{proxy_port} handshake failed: {resp}")
+        # 1. 协商版本与认证方法：无密码
+        s.sendall(b"\x05\x01\x00")
+        resp = _recv_exact(s, 2)
+        if resp[0] != 5 or resp[1] != 0:
+            raise ConnectionError(f"SOCKS5 proxy {proxy_host}:{proxy_port} handshake failed: {resp!r}")
 
-    # 2. 发起 CONNECT 请求（使用域名 0x03 避免本地 DNS 污染）
-    target_bytes = target_host.encode("utf-8")
-    req = b"\x05\x01\x00\x03" + bytes([len(target_bytes)]) + target_bytes + target_port.to_bytes(2, "big")
-    s.sendall(req)
+        # 2. 发起 CONNECT 请求（使用域名 0x03 避免本地 DNS 污染）
+        target_bytes = target_host.encode("utf-8")
+        if len(target_bytes) > 255:
+            raise ValueError(f"target host too long for SOCKS5: {target_host!r}")
+        req = b"\x05\x01\x00\x03" + bytes([len(target_bytes)]) + target_bytes + target_port.to_bytes(2, "big")
+        s.sendall(req)
 
-    # 3. 读取代理回包
-    resp = s.recv(10)
-    if len(resp) < 4 or resp[1] != 0:
-        s.close()
-        rep_code = resp[1] if len(resp) > 1 else -1
-        raise ConnectionError(f"SOCKS5 proxy connect to {target_host}:{target_port} failed with code {rep_code}")
-
-    return s
+        # 3. 完整读取 SOCKS5 回包（兼容 IPv4 0x01 / Domain 0x03 / IPv6 0x04）
+        hdr = _recv_exact(s, 4)
+        if hdr[0] != 5 or hdr[1] != 0:
+            raise ConnectionError(f"SOCKS5 proxy connect to {target_host}:{target_port} failed with code {hdr[1]}")
+        atyp = hdr[3]
+        if atyp == 1:
+            _recv_exact(s, 6)
+        elif atyp == 3:
+            alen = _recv_exact(s, 1)[0]
+            _recv_exact(s, alen + 2)
+        elif atyp == 4:
+            _recv_exact(s, 18)
+        else:
+            raise ConnectionError(f"SOCKS5 proxy returned unsupported ATYP {atyp}")
+        return s
+    except Exception:
+        try:
+            s.close()
+        except OSError:
+            pass
+        raise
 
 
 class SOCKS5IMAP4_SSL(imaplib.IMAP4_SSL):

@@ -182,7 +182,7 @@ const downloadAttachment = async (email, attachment) => {
     document.body.appendChild(link)
     link.click()
     link.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 0)
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
   } catch (cause) {
     if (cause?.name !== 'CanceledError' && cause?.name !== 'AbortError') {
       message.error(cause?.message || unifiedT('detail.downloadFailed'))

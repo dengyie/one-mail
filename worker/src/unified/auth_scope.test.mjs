@@ -200,7 +200,7 @@ test("addressAuth scopes email query strictly to its own to_addr", async () => {
     addressAuth: { address: "bot@dengyie.tech", address_id: 123 },
   });
   const filter = await resolveScopedEmailFilter(c, {});
-  assert.equal(filter.where, "(1=1) AND emails.to_addr COLLATE NOCASE = ?");
+  assert.equal(filter.where, "(1=1) AND emails.source = 'cf_routing' AND emails.to_addr COLLATE NOCASE = ?");
   assert.deepEqual(filter.params, ["bot@dengyie.tech"]);
 
   // Passing domain under addressAuth must fail closed
@@ -211,8 +211,10 @@ test("addressAuth scopes email query strictly to its own to_addr", async () => {
   const mismatchFilter = await resolveScopedEmailFilter(c, { addr: "other@dengyie.tech" });
   assert.deepEqual(mismatchFilter, { where: "0=1", params: [] });
 
-  // checkRowAccess with addressAuth
-  assert.equal(await checkRowAccess(c, { to_addr: "bot@dengyie.tech" }), true);
-  assert.equal(await checkRowAccess(c, { to_addr: "other@dengyie.tech" }), false);
+  // checkRowAccess with addressAuth requires cf_routing
+  assert.equal(await checkRowAccess(c, { source: "cf_routing", to_addr: "bot@dengyie.tech" }), true);
+  assert.equal(await checkRowAccess(c, { source: "imap_gmail", to_addr: "bot@dengyie.tech" }), false);
+  assert.equal(await checkRowAccess(c, { to_addr: "bot@dengyie.tech" }), false);
+  assert.equal(await checkRowAccess(c, { source: "cf_routing", to_addr: "other@dengyie.tech" }), false);
 });
 

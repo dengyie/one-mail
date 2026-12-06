@@ -20,9 +20,15 @@ import requests
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
 
 from .config import AccountConfig, Config, WorkerDestination
-from .d1_quota import database_quota_error
+from .attachment_fetch import (
+    OutboundAttachmentFetchError,
+    OutboundAttachmentUnavailable,
+    hydrate_outbound_attachments,
+)
+from .lease_queue import queue_retry_backoff_ms, raise_if_quota_exhausted as _raise_quota_error
 from .network_guard import assert_public_user_account, UnsafeMailTargetError
 from .oauth_sender import send_oauth_with_reconcile
+from .outbound_errors import OutboundBatchError
 from .remote_accounts import fetch_user_accounts
 from .smtp_sender import (
     OutboundIdentityError,
@@ -38,15 +44,10 @@ log = logging.getLogger("one-mail-agg")
 
 OUTBOUND_CLAIM_LIMIT = 20
 
-
-class OutboundBatchError(RuntimeError):
-    """One or more queues failed; result contains only acknowledged outcomes."""
-
-    def __init__(self, failures: list[tuple[str, Exception]], result: dict):
-        self.failures = tuple(failures)
-        super().__init__("outbound batch incomplete: " + "; ".join(
-            f"{context}: {type(error).__name__}" for context, error in self.failures))
-        self.result = result
+# Mirrors worker/src/core/outbound_mail.ts: outboundProviderSupportsAttachments.
+# These adapters have no attachment serialisation, so a job carrying files must
+# fail before hydration/sending instead of silently dropping the bytes.
+ATTACHMENT_UNSUPPORTED_SOURCES = frozenset({"graph_outlook", "agently"})
 
 
 def _claim_response(config: Config | WorkerDestination, lease_token: str, limit: int):
@@ -64,18 +65,6 @@ def _claim_response(config: Config | WorkerDestination, lease_token: str, limit:
 def _claim_response_with_retry(config: Config | WorkerDestination, lease_token: str, limit: int):
     destination = config.destinations[0] if isinstance(config, Config) else config
     return call_with_transport_retry(lambda: _claim_response(destination, lease_token, limit))
-
-
-def _raise_quota_error(response) -> None:
-    """Surface a Worker-side D1 budget 503 as a pause, not a transport retry.
-
-    A claim is a full-scan read: hammering an exhausted read window burns the
-    remaining scan budget on every retry (#188's phantom-burn scenario). The
-    caller's queue loop pauses until retry_at instead (2026-11-20 incident).
-    """
-    quota = database_quota_error(response, time.time())
-    if quota is not None:
-        raise quota from quota.__cause__
 
 
 def claim_outbound_jobs(config: Config, *, limit: int = OUTBOUND_CLAIM_LIMIT) -> tuple[str, list[dict]]:
@@ -163,9 +152,22 @@ def _payload_from_job(job: dict) -> dict:
     return fallback
 
 
-def execute_outbound(config: Config, account: AccountConfig, job: dict) -> dict | None:
+def execute_outbound(
+    config: Config,
+    account: AccountConfig,
+    job: dict,
+    *,
+    lease_until_ms: int | None = None,
+) -> dict | None:
     """Execute one outbound send and return a report projection (or None)."""
+    if lease_until_ms is None:
+        # Direct callers may pass a claim row; process_outbound_jobs forwards
+        # the value explicitly. Either way the fetch phase must respect the
+        # lease so the result can still be reported before it expires.
+        lease_until_ms = job.get("lease_until")
     payload = _payload_from_job(job)
+    if job.get("id") and not payload.get("job_id"):
+        payload["job_id"] = str(job.get("id"))
     if not payload.get("to_addr"):
         raise OutboundIdentityError("outbound job has no recipient address")
     if not payload.get("from_addr"):
@@ -178,6 +180,21 @@ def execute_outbound(config: Config, account: AccountConfig, job: dict) -> dict 
             f"outbound job from address {payload.get('from_addr')!r} does not match account {account.id}")
 
     source = str(account.source or "").strip().lower()
+    # Attachments must be hydrated before any irreversible provider call, so a
+    # missing/stale object fails the job without risking a partial send.
+    if payload.get("attachments"):
+        if source in ATTACHMENT_UNSUPPORTED_SOURCES:
+            raise OutboundUnsupported(
+                f"outbound provider {source} does not support attachments (account {account.id})")
+        payload = hydrate_outbound_attachments(
+            payload, config, lease_until_ms=lease_until_ms)
+    if lease_until_ms is not None and not isinstance(lease_until_ms, bool):
+        try:
+            remaining_sec = float(lease_until_ms) / 1000.0 - time.time()
+        except (TypeError, ValueError):
+            remaining_sec = None
+        if remaining_sec is not None and remaining_sec < 2.0:
+            raise OutboundOutcomeUnknown("outbound lease nearly expired before send")
     if source in ("imap_qq", "imap_163", "imap_custom"):
         # App-password SMTP send with sent-folder reconciliation on ambiguity.
         provider_id = send_with_reconcile(account, payload, config)
@@ -209,6 +226,11 @@ def execute_outbound(config: Config, account: AccountConfig, job: dict) -> dict 
 
 def _retryable(error: Exception) -> bool:
     if isinstance(error, (OutboundOutcomeUnknown, ReconcileError)):
+        return True
+    # Attachment storage transport failures are transient. Metadata/byte
+    # failures are OutboundAttachmentUnavailable, an OutboundSendError, and
+    # intentionally fall through to the non-retryable result.
+    if isinstance(error, OutboundAttachmentFetchError):
         return True
     # HTTPError is a subclass of OSError (via IOError), so its status-code
     # discrimination must be checked before the generic OSError branch.
@@ -271,19 +293,20 @@ def process_outbound_jobs(config: Config, *, limit: int = OUTBOUND_CLAIM_LIMIT) 
             try:
                 if account.user_managed:
                     assert_public_user_account(account)
-                projection = execute_outbound(config, account, job)
+                projection = execute_outbound(
+                    config, account, job, lease_until_ms=job.get("lease_until"))
                 if projection:
                     report["provider_message_id"] = projection.get("provider_message_id")
             except OutboundUnsupported as error:
                 status, report = "unsupported", {"error": str(error)}
-            except (OutboundIdentityError, OutboundSendError, UnsafeMailTargetError) as error:
+            except (OutboundIdentityError, OutboundSendError,
+                    OutboundAttachmentUnavailable, UnsafeMailTargetError) as error:
                 status, report = "failed", {"error": str(error)}
             except Exception as error:
                 status, report = "failed", {"error": str(error)}
                 if _retryable(error):
                     status = "retry"
-                    attempts = max(1, int(job.get("attempts") or 1))
-                    report["retry_after_ms"] = min(300_000, 5_000 * (2 ** max(0, attempts - 1)))
+                    report["retry_after_ms"] = queue_retry_backoff_ms(job)
         try:
             report_outbound_result(config, job_id, lease_token, status, **report)
         except Exception as error:

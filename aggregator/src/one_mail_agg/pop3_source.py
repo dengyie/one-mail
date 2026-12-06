@@ -79,8 +79,11 @@ def fetch_new_pop3_messages(conn, account: AccountConfig, folder: str,
     整个收件箱塞内存（QQ 66MB 附件教训在 POP3 同样适用）。
     """
     seen = state.get_pop3_seen(account.id, folder)
-    # UIDL 返回（msg_num, msg）; 过滤掉已见的
+    # UIDL 返回（msg_num, msg）; 先裁剪服务端已删除的旧 UIDL，再过滤已见的
     uidls = _uidl_list(conn)
+    if seen and uidls:
+        state.prune_pop3_seen(account.id, folder, {uidl for _n, uidl in uidls})
+        seen = state.get_pop3_seen(account.id, folder)
     pending = [(n, uid) for n, uid in uidls if uid not in seen]
     if not pending:
         return []

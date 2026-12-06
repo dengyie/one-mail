@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 
 
 def _encode_flags(flags: set[str]) -> str:
@@ -68,6 +69,45 @@ class FlagStore:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS imap_metadata (
+                        address TEXT NOT NULL,
+                        mailbox TEXT NOT NULL,
+                        uid_validity INTEGER NOT NULL,
+                        PRIMARY KEY (address, mailbox)
+                    )
+                    """
+                )
+            finally:
+                conn.close()
+
+    def get_or_create_uidvalidity(self, address: str, mailbox: str) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT uid_validity FROM imap_metadata WHERE address = ? AND mailbox = ?",
+                    (address, mailbox),
+                ).fetchone()
+                if row is not None:
+                    return int(row[0])
+                uid_validity = max(1, int(time.time()))
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO imap_metadata (address, mailbox, uid_validity) VALUES (?, ?, ?)",
+                        (address, mailbox, uid_validity),
+                    )
+                    row = conn.execute(
+                        "SELECT uid_validity FROM imap_metadata WHERE address = ? AND mailbox = ?",
+                        (address, mailbox),
+                    ).fetchone()
+                    conn.execute("COMMIT")
+                    return int(row[0]) if row is not None else uid_validity
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
             finally:
                 conn.close()
 
@@ -111,14 +151,18 @@ class FlagStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    placeholders = ",".join("?" for _ in uids)
-                    rows = conn.execute(
-                        "SELECT uid, flags FROM imap_flags"
-                        " WHERE address = ? AND mailbox = ?"
-                        f" AND uid IN ({placeholders})",
-                        (address, mailbox, *uids),
-                    ).fetchall()
-                    current = {uid: _decode_flags(text) for uid, text in rows}
+                    current: dict[int, set[str]] = {}
+                    for i in range(0, len(uids), 500):
+                        chunk = uids[i:i + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            "SELECT uid, flags FROM imap_flags"
+                            " WHERE address = ? AND mailbox = ?"
+                            f" AND uid IN ({placeholders})",
+                            (address, mailbox, *chunk),
+                        ).fetchall()
+                        for uid, text in rows:
+                            current[uid] = _decode_flags(text)
                     upserts = []
                     for uid in uids:
                         old = current.get(uid, set())

@@ -2,6 +2,9 @@ import json
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+DEFAULT_ATTACHMENT_STORAGE_URL = "http://127.0.0.1:39001"
+DEFAULT_ATTACHMENT_STORAGE_TOKEN_FILE = "/opt/one-mail-agg/attachment-storage.token"
+
 
 @dataclass(frozen=True)
 class WorkerDestination:
@@ -143,6 +146,13 @@ class AccountConfig:
         }.get(source, ("", 0, False))
 
         explicit_host = str(self.smtp_host or "").strip()
+        if (
+            not explicit_host
+            and not self.smtp_port
+            and source in ("imap_qq", "imap_163", "imap_gmail", "imap_outlook")
+        ):
+            return defaults[0], defaults[1], bool(defaults[2])
+
         if explicit_host:
             host = explicit_host
         elif source in ("imap_qq", "imap_163", "imap_gmail", "imap_outlook"):
@@ -199,6 +209,10 @@ class Config:
     accounts: list[AccountConfig]
     state_path: str = "./sync_state.json"
     config_path: str | None = None   # load_config 回填，供 refresh_token 轮换写回
+    # Optional: local attachment object store used to hydrate outbound
+    # attachments. Defaults keep older config.json files working unchanged.
+    attachment_storage_url: str = DEFAULT_ATTACHMENT_STORAGE_URL
+    attachment_storage_token_file: str = DEFAULT_ATTACHMENT_STORAGE_TOKEN_FILE
     shards: list[ShardConfig] = field(default_factory=list)
     _primary: WorkerDestination = field(init=False, repr=False)
     _destinations: tuple[WorkerDestination, ...] = field(init=False, repr=False)
@@ -207,6 +221,11 @@ class Config:
     def __post_init__(self):
         if not isinstance(self.shards, list):
             raise ValueError("shards must be an array")
+        if not isinstance(self.attachment_storage_url, str) or not self.attachment_storage_url.strip():
+            raise ValueError("attachment_storage_url must be a non-empty string")
+        if not isinstance(self.attachment_storage_token_file, str) or not self.attachment_storage_token_file.strip():
+            raise ValueError("attachment_storage_token_file must be a non-empty string")
+        self.attachment_storage_url = self.attachment_storage_url.strip().rstrip("/")
         self._primary = WorkerDestination(
             "primary", self.worker_base_url.rstrip("/"), self.admin_token, "/admin/unified")
         destinations = [self._primary]
@@ -260,5 +279,8 @@ def load_config(path: str) -> Config:
         accounts=accounts,
         state_path=raw.get("state_path", "./sync_state.json"),
         config_path=path,
+        attachment_storage_url=raw.get("attachment_storage_url", DEFAULT_ATTACHMENT_STORAGE_URL),
+        attachment_storage_token_file=raw.get(
+            "attachment_storage_token_file", DEFAULT_ATTACHMENT_STORAGE_TOKEN_FILE),
         shards=raw.get("shards", []),
     )

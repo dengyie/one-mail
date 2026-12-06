@@ -1,7 +1,14 @@
+import contextlib
 import json
 import os
+import shutil
 import threading
 import time
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 # 连续失败 N 轮后进入退避；退避时长（秒）
 FAILBACK_MAX_FAILS = 3
@@ -46,7 +53,13 @@ class SyncState:
                 with open(path, "r", encoding="utf-8") as f:
                     try:
                         self._data = json.load(f)
-                    except (json.JSONDecodeError, OSError):
+                    except json.JSONDecodeError:
+                        try:
+                            shutil.copy2(path, f"{path}.corrupt")
+                        except OSError:
+                            pass
+                        self._data = {}
+                    except OSError:
                         self._data = {}
             self._data.setdefault("last_uid", {})
             self._data.setdefault("uidvalidity", {})
@@ -142,6 +155,18 @@ class SyncState:
             key = self._key(account_id, folder)
             self._append_pop3_seen_locked(key, uidls)
             self._save_locked()
+
+    def prune_pop3_seen(self, account_id: str, folder: str, live_uidls: set[str]) -> None:
+        """Remove deleted POP3 UIDLs that no longer exist on the server."""
+        with self._lock:
+            key = self._key(account_id, folder)
+            ordered = self._ordered_pop3_seen_locked(key)
+            if not ordered:
+                return
+            pruned = [uid for uid in ordered if uid in live_uidls]
+            if len(pruned) != len(ordered):
+                self._data["pop3_seen"][key] = pruned
+                self._save_locked()
 
     # --- 降级固定（fallback pin）---
 
@@ -256,21 +281,52 @@ class SyncState:
             skip_until = float(pa.get("skip_until", 0) or 0)
             return skip_until > now
 
+    @contextlib.contextmanager
+    def _advisory_file_lock(self):
+        if _fcntl is None:
+            yield
+            return
+        lock_path = f"{self.path}.lock"
+        fd = None
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     def _save_locked(self) -> None:
         tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._data, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
-        except Exception:
+        with self._advisory_file_lock():
             try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except OSError:
-                pass
-            raise
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self._data, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+                raise
 
     def save(self) -> None:
         with self._lock:

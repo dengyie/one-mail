@@ -346,3 +346,34 @@ def test_send_with_reconcile_reconcile_error_keeps_original_cause(monkeypatch):
         smtp.send_with_reconcile(account, _payload(), None)
     assert caught.value is original
     assert caught.value.__cause__ is None
+
+
+def test_reconcile_sent_folder_handles_non_ascii_subject_without_imap_search_encoding_error(monkeypatch):
+    from types import SimpleNamespace
+
+    captured_criteria = []
+    account = _smtp_account()
+    client = _FakeImapSent(
+        folders=("Sent",),
+        search_uids=[88],
+        internaldate=_RECENT_DATE,
+        envelope=SimpleNamespace(
+            subject="=?utf-8?b?5rWL6K+V6YKu5Lu25Li76aKY?=",
+            to=(SimpleNamespace(mailbox=b"to", host=b"example.com"),),
+            cc=(),
+            bcc=(),
+        ),
+    )
+    orig_search = client.search
+
+    def recording_search(criteria, charset=None):
+        captured_criteria.append(list(criteria))
+        return orig_search(criteria, charset=charset)
+
+    client.search = recording_search
+    monkeypatch.setattr(smtp, "_imap_client_for_account", lambda account, config: client)
+
+    payload = _payload(subject="测试邮件主题", message_id="<test-cn-1@example.com>")
+    assert smtp.reconcile_sent_folder(account, payload, None) == "88"
+    assert all("测试邮件主题" not in str(item) for crit in captured_criteria for item in crit)
+    assert any(crit[:2] == ["HEADER", "Message-ID"] for crit in captured_criteria)

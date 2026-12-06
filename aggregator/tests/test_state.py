@@ -1,3 +1,5 @@
+import pytest
+
 from one_mail_agg.state import SyncState
 
 
@@ -210,3 +212,26 @@ def test_pop3_seen_many_fifo_cap(tmp_path):
     assert len(seen) <= POP3_SEEN_MAX
     assert "U-00000" not in seen
     assert f"U-{POP3_SEEN_MAX + 499:05d}" in seen
+
+
+def test_advisory_file_lock_propagates_save_oserror_without_double_yield(tmp_path, monkeypatch):
+    import one_mail_agg.state as state_mod
+
+    flock_calls = []
+
+    class _FakeFcntl:
+        LOCK_EX = 2
+        LOCK_UN = 8
+
+        @staticmethod
+        def flock(fd, op):
+            flock_calls.append(op)
+
+    monkeypatch.setattr(state_mod, "_fcntl", _FakeFcntl)
+    s = SyncState(str(tmp_path / "st.json"))
+    monkeypatch.setattr(state_mod.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+
+    with pytest.raises(OSError, match="disk full"):
+        with s._lock:
+            s._save_locked()
+    assert flock_calls == [_FakeFcntl.LOCK_EX, _FakeFcntl.LOCK_UN]

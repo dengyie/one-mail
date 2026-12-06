@@ -330,7 +330,7 @@ const downloadAttachment = async (attachment) => {
     document.body.appendChild(link)
     link.click()
     link.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 0)
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
   } catch (e) {
     if (e?.name !== 'CanceledError' && e?.name !== 'AbortError') message.error(e.message || t('detail.downloadFailed'))
   } finally {

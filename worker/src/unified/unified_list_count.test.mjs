@@ -15,7 +15,7 @@ const indexSrc = readFileSync(
     fileURLToPath(new URL("./index.ts", import.meta.url)), "utf8"
 );
 const commonSrc = readFileSync(
-    fileURLToPath(new URL("../common.ts", import.meta.url)), "utf8"
+    fileURLToPath(new URL("../core/list_query.ts", import.meta.url)), "utf8"
 );
 
 test("listEmails parses with_count out of the query string", () => {

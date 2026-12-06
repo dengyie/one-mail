@@ -119,6 +119,23 @@ api.use("/api/unified/*", async (c, next) => {
     }
 
     // 回退：x-admin-auth 管理密码通道（管理员后台/运维直接凭管理密码访问统一收件箱与域名邮箱）
+    if (hasAdminAuthHeader) {
+        if (await isAdminLockedOut(c)) {
+            return c.json({ error: "rate limit exceeded" }, 429);
+        }
+        if (await checkIsAdmin(c)) {
+            await clearAdminFailures(c, await getAdminFailCount(c));
+            c.set("unifiedUserAuth", {
+                userPayload: null,
+                isAdmin: true,
+                userRole: c.env.ADMIN_USER_ROLE || "admin",
+            });
+            await next();
+            return;
+        }
+        await recordAdminFailure(c);
+        return c.json({ error: "invalid admin credential" }, 401);
+    }
     if (await checkIsAdmin(c)) {
         c.set("unifiedUserAuth", {
             userPayload: null,

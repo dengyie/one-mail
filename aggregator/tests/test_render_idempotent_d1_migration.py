@@ -64,7 +64,7 @@ def test_render_already_migrated_db_replays_only_idempotent_repair_tail():
     rendered = module.render_migration(canonical, {"id", "source", *TARGET_COLUMNS})
 
     assert "ALTER TABLE emails ADD COLUMN" not in rendered
-    assert "UPDATE emails" in rendered
+    assert "UPDATE emails" not in rendered
     assert "CREATE INDEX IF NOT EXISTS idx_emails_account_order_cursor" in rendered
 
 

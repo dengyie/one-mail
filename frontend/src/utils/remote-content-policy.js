@@ -225,20 +225,22 @@ export function blockRemoteContent(html, options) {
 
     blockedCount = 0;
     allowRemoteRefs = Boolean(options?.allowRemote);
-    const sanitised = getPurifier().sanitize(html, {
-        FORBID_TAGS: FORBIDDEN,
-        // Mail layout leans on <style> blocks, so they are kept and their
-        // url() references filtered instead of dropping the tag wholesale.
-        // FORCE_BODY is what makes a leading <style> survive: without it the
-        // parser hoists it into <head> and DOMPurify discards it.
-        ADD_TAGS: ['style'],
-        FORCE_BODY: true,
-        ALLOWED_URI_REGEXP,
-        ALLOW_DATA_ATTR: true,
-    });
-
-    // Reset per-call state so the next invocation without the option is
-    // guaranteed to start from the strict default.
-    allowRemoteRefs = false;
-    return { html: sanitised, blocked: blockedCount };
+    try {
+        const sanitised = getPurifier().sanitize(html, {
+            FORBID_TAGS: FORBIDDEN,
+            // Mail layout leans on <style> blocks, so they are kept and their
+            // url() references filtered instead of dropping the tag wholesale.
+            // FORCE_BODY is what makes a leading <style> survive: without it the
+            // parser hoists it into <head> and DOMPurify discards it.
+            ADD_TAGS: ['style'],
+            FORCE_BODY: true,
+            ALLOWED_URI_REGEXP,
+            ALLOW_DATA_ATTR: true,
+        });
+        return { html: sanitised, blocked: blockedCount };
+    } finally {
+        // Reset per-call state even if sanitize throws.
+        allowRemoteRefs = false;
+        blockedCount = 0;
+    }
 }

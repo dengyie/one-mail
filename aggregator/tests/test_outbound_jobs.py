@@ -302,7 +302,7 @@ def test_process_retryable_execution_error_is_reported_for_retry(monkeypatch):
     monkeypatch.setattr(outbound, "claim_outbound_jobs", lambda config, limit=20: ("lease-1", [_job()]))
     monkeypatch.setattr(
         outbound, "execute_outbound",
-        lambda *a: (_ for _ in ()).throw(outbound.OutboundOutcomeUnknown("lost")),
+        lambda *a, **k: (_ for _ in ()).throw(outbound.OutboundOutcomeUnknown("lost")),
     )
     reports = []
     monkeypatch.setattr(
@@ -320,7 +320,7 @@ def test_process_identity_error_is_reported_failed(monkeypatch):
     monkeypatch.setattr(outbound, "claim_outbound_jobs", lambda config, limit=20: ("lease-1", [_job()]))
     monkeypatch.setattr(
         outbound, "execute_outbound",
-        lambda *a: (_ for _ in ()).throw(outbound.OutboundIdentityError("bad credentials")),
+        lambda *a, **k: (_ for _ in ()).throw(outbound.OutboundIdentityError("bad credentials")),
     )
     reports = []
     monkeypatch.setattr(
@@ -338,7 +338,7 @@ def test_process_success_with_provider_message_id(monkeypatch):
     monkeypatch.setattr(outbound, "claim_outbound_jobs", lambda config, limit=20: ("lease-1", [_job()]))
     monkeypatch.setattr(
         outbound, "execute_outbound",
-        lambda *a: {"provider_message_id": "msg-42"},
+        lambda *a, **k: {"provider_message_id": "msg-42"},
     )
     reports = []
     monkeypatch.setattr(
@@ -355,7 +355,7 @@ def test_process_report_failure_surfaces_batch_error(monkeypatch):
     config = _config([account])
     report_error = requests.Timeout("report lost")
     monkeypatch.setattr(outbound, "claim_outbound_jobs", lambda config, limit=20: ("lease-1", [_job()]))
-    monkeypatch.setattr(outbound, "execute_outbound", lambda *a: None)
+    monkeypatch.setattr(outbound, "execute_outbound", lambda *a, **k: None)
     monkeypatch.setattr(
         outbound, "report_outbound_result",
         lambda *a, **k: (_ for _ in ()).throw(report_error),
