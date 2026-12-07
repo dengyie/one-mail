@@ -1,5 +1,6 @@
 import logging
 import multiprocessing
+import os
 import signal
 import sys
 import time
@@ -12,11 +13,21 @@ _logger = logging.getLogger(__name__)
 _logger.setLevel(logging.INFO)
 
 
+def _terminate_children(process_list, parent_pid: int) -> bool:
+    if os.getpid() != parent_pid:
+        return False
+    for p in process_list:
+        if getattr(p, "_popen", None) is not None and p.is_alive():
+            p.terminate()
+    return True
+
+
 def main() -> int:
     _logger.info(
         "Starting server proxy_url=%s smtp_port=%s imap_port=%s",
         settings.proxy_url, settings.port, settings.imap_port,
     )
+    parent_pid = os.getpid()
     process_list = [
         multiprocessing.Process(target=start_smtp_server, name="smtp-server"),
         multiprocessing.Process(target=start_imap_server, name="imap-server"),
@@ -25,17 +36,15 @@ def main() -> int:
 
     def _stop_children(signum=None, _frame=None):
         nonlocal stopping
+        if not _terminate_children(process_list, parent_pid):
+            return
         stopping = True
-        for p in process_list:
-            if p.is_alive():
-                p.terminate()
-
-    signal.signal(signal.SIGTERM, _stop_children)
-    signal.signal(signal.SIGINT, _stop_children)
 
     try:
         for p in process_list:
             p.start()
+        signal.signal(signal.SIGTERM, _stop_children)
+        signal.signal(signal.SIGINT, _stop_children)
         exit_code = 0
         while not stopping:
             for p in process_list:

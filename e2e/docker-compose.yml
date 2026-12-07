@@ -126,10 +126,10 @@ services:
       PROXY_URL: http://worker:8787
       PORT: "8026"
       IMAP_PORT: "11144"
-      smtp_tls_cert: /certs/cert.pem
-      smtp_tls_key: /certs/key.pem
-      imap_tls_cert: /certs/cert.pem
-      imap_tls_key: /certs/key.pem
+      smtp_tls_cert: /tmp/certs/cert.pem
+      smtp_tls_key: /tmp/certs/key.pem
+      imap_tls_cert: /tmp/certs/cert.pem
+      imap_tls_key: /tmp/certs/key.pem
     entrypoint: ["/bin/bash", "/e2e-scripts/smtp-tls-entrypoint.sh"]
     volumes:
       - ./scripts:/e2e-scripts:ro

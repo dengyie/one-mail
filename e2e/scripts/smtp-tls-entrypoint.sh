@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CERT_DIR="/certs"
+CERT_DIR="${CERT_DIR:-/tmp/certs}"
 mkdir -p "$CERT_DIR"
 
 if [ ! -f "$CERT_DIR/cert.pem" ] || [ ! -f "$CERT_DIR/key.pem" ]; then

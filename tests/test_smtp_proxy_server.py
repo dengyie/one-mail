@@ -219,3 +219,34 @@ def test_smtp_authenticator_and_handle_data_skips_attachments_and_adds_basic_aut
     assert captured["json"]["content"] == "Real body"
     assert captured["json"]["is_html"] is False
     assert captured["headers"]["x-custom-auth"] == "basic-secret"
+
+
+def test_terminate_children_ignores_unstarted_and_child_pid():
+    pytest.importorskip("aiosmtpd")
+    pytest.importorskip("twisted.mail.imap4")
+    proxy_main = _load("main")
+
+    class _FakeProc:
+        def __init__(self, alive: bool, has_popen: bool):
+            self._popen = object() if has_popen else None
+            self._alive = alive
+            self.terminated = False
+
+        def is_alive(self):
+            return self._alive
+
+        def terminate(self):
+            self.terminated = True
+
+    unstarted = _FakeProc(alive=True, has_popen=False)
+    live = _FakeProc(alive=True, has_popen=True)
+    dead = _FakeProc(alive=False, has_popen=True)
+    # Wrong parent PID -> forked child must never terminate siblings
+    assert proxy_main._terminate_children([unstarted, live, dead], -1) is False
+    assert not unstarted.terminated and not live.terminated and not dead.terminated
+
+    import os
+    assert proxy_main._terminate_children([unstarted, live, dead], os.getpid()) is True
+    assert not unstarted.terminated
+    assert live.terminated is True
+    assert not dead.terminated
