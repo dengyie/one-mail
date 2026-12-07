@@ -128,9 +128,23 @@ export const reportStatus = async (c: Context<HonoCustomType>) => {
 export const reportRefreshToken = async (c: Context<HonoCustomType>) => {
     const { id } = c.req.param();
     const msgs = i18n.getMessagesbyContext(c);
-    const body = await c.req.json().catch(() => ({})) as { refresh_token?: string; expected_prev_rt?: string };
+    const body = await c.req.json().catch(() => ({})) as {
+        refresh_token?: string;
+        expected_prev_rt?: string;
+        client_id?: unknown;
+    };
     const refreshToken = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
     const expectedPrevRt = typeof body.expected_prev_rt === "string" ? body.expected_prev_rt.trim() : "";
+    let clientId = "";
+    if (body.client_id !== undefined && body.client_id !== null && body.client_id !== "") {
+        if (typeof body.client_id !== "string") {
+            return c.text(msgs.InvalidInputMsg, 400);
+        }
+        clientId = body.client_id.trim();
+        if (!clientId || clientId.length > 256 || /[\r\n\0]/.test(clientId)) {
+            return c.text(msgs.InvalidInputMsg, 400);
+        }
+    }
     if (!refreshToken || refreshToken.length > 4096) {
         return c.text(msgs.InvalidInputMsg, 400);
     }
@@ -152,7 +166,7 @@ export const reportRefreshToken = async (c: Context<HonoCustomType>) => {
                 // Fall through to mergeRotatedRefreshToken validation.
             }
         }
-        const merged = mergeRotatedRefreshToken(decrypted, refreshToken);
+        const merged = mergeRotatedRefreshToken(decrypted, refreshToken, clientId || undefined);
         if (!merged.ok) {
             console.error(`refresh_token write-back rejected for ${id}: ${merged.reason}`);
             return c.text(msgs.InvalidInputMsg, 400);

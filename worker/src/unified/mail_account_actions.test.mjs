@@ -41,5 +41,25 @@ test("mergeRotatedRefreshToken accepts oauth with extra unknown fields", () => {
   assert.equal(merged.ok, true);
   const oauth = JSON.parse(merged.oauthJson);
   assert.equal(oauth.tenant, "consumers");
+  assert.equal(oauth.client_id, "c");
   assert.equal(oauth.refresh_token, "N");
+});
+
+test("mergeRotatedRefreshToken updates client_id when provided and preserves existing when omitted", () => {
+  const base = JSON.stringify({ provider: "agently", client_id: "cli_old", refresh_token: "R_OLD" });
+  const updated = mergeRotatedRefreshToken(base, "R_NEW", "cli_new");
+  assert.equal(updated.ok, true);
+  assert.deepEqual(JSON.parse(updated.oauthJson), {
+    provider: "agently",
+    client_id: "cli_new",
+    refresh_token: "R_NEW",
+  });
+
+  const kept = mergeRotatedRefreshToken(base, "R_NEW", "   ");
+  assert.equal(kept.ok, true);
+  assert.deepEqual(JSON.parse(kept.oauthJson), {
+    provider: "agently",
+    client_id: "cli_old",
+    refresh_token: "R_NEW",
+  });
 });

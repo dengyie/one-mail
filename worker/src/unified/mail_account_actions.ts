@@ -26,7 +26,8 @@ export type MergeRefreshTokenResult =
 
 export const mergeRotatedRefreshToken = (
     oauthJson: string | null,
-    newRefreshToken: string
+    newRefreshToken: string,
+    newClientId?: string,
 ): MergeRefreshTokenResult => {
     if (!oauthJson) return { ok: false, reason: "no_oauth" };
     let oauth: unknown;
@@ -38,5 +39,11 @@ export const mergeRotatedRefreshToken = (
     if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) {
         return { ok: false, reason: "not_object" };
     }
-    return { ok: true, oauthJson: JSON.stringify({ ...(oauth as object), refresh_token: newRefreshToken }) };
+    const trimmedClientId = typeof newClientId === "string" ? newClientId.trim() : "";
+    const nextOauth: Record<string, unknown> = {
+        ...(oauth as object),
+        refresh_token: newRefreshToken,
+        ...(trimmedClientId ? { client_id: trimmedClientId } : {}),
+    };
+    return { ok: true, oauthJson: JSON.stringify(nextOauth) };
 };
