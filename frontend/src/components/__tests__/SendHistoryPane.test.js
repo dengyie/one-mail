@@ -6,8 +6,8 @@ const pane = readFileSync(fileURLToPath(new URL('../SendHistoryPane.vue', import
 const sendBox = readFileSync(fileURLToPath(new URL('../SendBox.vue', import.meta.url)), 'utf8')
 
 describe('send history auto-refresh and provider id contracts', () => {
-  it('refreshes quietly every 15 seconds without remounting SendBox', () => {
-    expect(pane).toContain('const AUTO_REFRESH_MS = 15000')
+  it('refreshes quietly every 45 seconds without remounting SendBox', () => {
+    expect(pane).toContain('const AUTO_REFRESH_MS = 45000')
     expect(pane).toContain('window.setInterval(autoRefreshList, AUTO_REFRESH_MS)')
     expect(pane).toContain("document.addEventListener('visibilitychange', handleVisibilityChange)")
     expect(pane).toContain('onBeforeUnmount(() => {')

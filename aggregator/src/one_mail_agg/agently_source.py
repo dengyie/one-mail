@@ -27,6 +27,7 @@ import requests
 
 from .config import AccountConfig, Config
 from .state import SyncState
+from .token_cache import AGENTLY_AT_CACHE
 from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from_config
 from .normalize import normalize_message
 from .uploader import upload_emails
@@ -99,21 +100,57 @@ def agently_access_token(oauth: dict, on_rotated=None) -> str:
     return access
 
 
-def agently_access_token_locked(account: AccountConfig, config: Config | None) -> str:
-    """锁内兑换 Agently access token（redemption_lock 见 token_store 模块注释）。
+_AGENTLY_AT_TTL_SECONDS = 1800.0
 
-    access_token 有效期 1h，refresh_token 是否轮换由服务端决定；无论轮换与否，
-    都必须与 IMAP/mutation 并发通路共享同一把进程级兑换锁。
+
+def agently_access_token_locked(account: AccountConfig, config: Config | None) -> str:
+    """锁内兑换并短期缓存 Agently access token（redemption_lock 见 token_store 模块注释）。
+
+    access_token 有效期 1h，进程内缓存 30 分钟；并发/多路径先查内存，过期或 401
+    再持锁回读最新 RT 兑换，大幅降低向 Worker 回写轮换 RT 的 D1 rows_written。
     """
     with redemption_lock(account.id):
         refresh_rt_from_config(config, account)
-        return agently_access_token(
-            account.oauth,
+        oauth = account.oauth or {}
+        old_rt = str(oauth.get("refresh_token") or "")
+        cache_key = ("agently", account.id, old_rt)
+        cached = AGENTLY_AT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        token = agently_access_token(
+            oauth,
             make_rotated_callback(
                 config if (config is not None and (config.config_path or account.user_managed)) else None,
                 account,
             ),
         )
+        new_rt = str(oauth.get("refresh_token") or old_rt)
+        if new_rt != old_rt:
+            AGENTLY_AT_CACHE.invalidate(cache_key)
+        AGENTLY_AT_CACHE.put(("agently", account.id, new_rt), token, _AGENTLY_AT_TTL_SECONDS)
+        return token
+
+
+def _is_agently_unauthorized(error: Exception) -> bool:
+    if isinstance(error, AgentlyAuthError):
+        return True
+    if isinstance(error, AgentlyError):
+        return getattr(error, "status_code", None) == 401
+    if isinstance(error, requests.HTTPError):
+        return error.response is not None and error.response.status_code == 401
+    return False
+
+
+def _call_with_agently_token(account: AccountConfig, config: Config | None, fn):
+    access_token = agently_access_token_locked(account, config)
+    try:
+        return fn(access_token)
+    except Exception as error:
+        if not _is_agently_unauthorized(error):
+            raise
+        AGENTLY_AT_CACHE.invalidate_prefix(("agently", account.id))
+        refreshed = agently_access_token_locked(account, config)
+        return fn(refreshed)
 
 
 def _api_get(access_token: str, path: str, params: dict | None = None) -> dict:
@@ -265,12 +302,9 @@ def fetch_agently_messages(
     return fetched, oversize_ids
 
 
-def sync_agently(account: AccountConfig, config: Config, state: SyncState,
-                 config_path: str | None = None) -> dict:
-    if not account.oauth or not account.oauth.get("refresh_token"):
-        raise ValueError(f"agently account {account.id} requires oauth.refresh_token (device flow)")
-
-    access_token = agently_access_token_locked(account, config)
+def _sync_agently_once(
+    access_token: str, account: AccountConfig, config: Config, state: SyncState,
+) -> dict:
     alias_id = _resolve_alias_id(access_token, account)
     folders = account.folders or ["INBOX"]
 
@@ -321,6 +355,15 @@ def sync_agently(account: AccountConfig, config: Config, state: SyncState,
     return {"synced": total_synced, "dropped": total_dropped, "protocol": "agently"}
 
 
+def sync_agently(account: AccountConfig, config: Config, state: SyncState,
+                 config_path: str | None = None) -> dict:
+    if not account.oauth or not account.oauth.get("refresh_token"):
+        raise ValueError(f"agently account {account.id} requires oauth.refresh_token (device flow)")
+    return _call_with_agently_token(
+        account, config, lambda tok: _sync_agently_once(tok, account, config, state),
+    )
+
+
 # --- Outbound (REST send) ---------------------------------------------------
 
 
@@ -348,16 +391,6 @@ def send_agently(account: AccountConfig, payload: dict, config) -> str | None:
     if not payload.get("to_addr"):
         raise OutboundIdentityError(f"agently account {account.id} send has no recipient")
 
-    with redemption_lock(account.id):
-        refresh_rt_from_config(config, account)
-        access_token = agently_access_token(
-            account.oauth,
-            make_rotated_callback(
-                config if (config is not None and (config.config_path or account.user_managed)) else None,
-                account,
-            ),
-        )
-
     is_html = bool(payload.get("is_html") or payload.get("body_html"))
     content = payload.get("body_html") if is_html else (payload.get("body_text") or "")
     body: dict = {
@@ -371,15 +404,18 @@ def send_agently(account: AccountConfig, payload: dict, config) -> str | None:
     if isinstance(cc, list) and cc:
         body["cc"] = [{"email": str(addr)} for addr in cc]
 
-    try:
+    def _do_send(access_token: str) -> dict:
         alias_id = _resolve_alias_id(access_token, account)
-        data = _envelope(requests.post(
+        return _envelope(requests.post(
             f"{AGENTLY_API_BASE}/v1/aliases/{alias_id}/messages/send",
             headers=_send_headers(access_token),
             json=body,
             timeout=30,
             proxies=_AGENTLY_DIRECT_PROXIES,
         ))
+
+    try:
+        data = _call_with_agently_token(account, config, _do_send)
     except AgentlyAuthError as error:
         raise OutboundUnsupported(f"agently send unauthorized: {error}") from error
     except AgentlyError as error:
@@ -422,20 +458,15 @@ def reconcile_agently_sent(
     from .smtp_sender import ReconcileError
 
     subject = str(payload.get("subject") or "").strip().lower()
-    with redemption_lock(account.id):
-        refresh_rt_from_config(config, account)
-        access_token = agently_access_token(
-            account.oauth,
-            make_rotated_callback(
-                config if (config is not None and (config.config_path or account.user_managed)) else None,
-                account,
-            ),
-        )
-    try:
+
+    def _do_reconcile(access_token: str) -> list:
         alias_id = _resolve_alias_id(access_token, account)
         data = _api_get(access_token, f"/v1/aliases/{alias_id}/messages",
                         {"dir": "sent", "limit": 10})
-        rows = data.get("data") or []
+        return data.get("data") or []
+
+    try:
+        rows = _call_with_agently_token(account, config, _do_reconcile)
     except (AgentlyError, requests.RequestException) as error:
         raise ReconcileError(
             f"agently sent reconciliation failed for {account.id}: {error}") from error

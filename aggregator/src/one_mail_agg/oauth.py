@@ -6,6 +6,7 @@ from imapclient import IMAPClient
 
 from .config import AccountConfig
 from .proxy_client import create_imap_client
+from .token_cache import IMAP_OAUTH_AT_CACHE
 from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from_config
 from .transport_retry import DIRECT_PROXIES, run_with_proxy_fallback
 
@@ -209,12 +210,41 @@ def oauth_client_factory(account: AccountConfig, config=None):
     provider = normalize_provider((account.oauth or {}).get("provider"))
     token_fn = _TOKEN_FN[provider]
     on_rotated = make_rotated_callback(config, account)
+    cacheable = provider in ("gmail", "outlook")
 
-    def factory(acc: AccountConfig) -> IMAPClient:
+    def _acquire_token(acc: AccountConfig, *, bypass_cache: bool = False) -> tuple[str, bool]:
         with redemption_lock(acc.id):
             refresh_rt_from_config(config, acc)
-            access = token_fn(acc.oauth or {}, on_rotated)
+            oauth = acc.oauth if acc.oauth is not None else {}
+            old_rt = str(oauth.get("refresh_token") or "")
+            if cacheable and not bypass_cache:
+                cached = IMAP_OAUTH_AT_CACHE.get((provider, acc.id, old_rt))
+                if cached is not None:
+                    return cached, True
+            access = token_fn(oauth, on_rotated)
+            if cacheable:
+                new_rt = str(oauth.get("refresh_token") or old_rt)
+                if new_rt != old_rt:
+                    IMAP_OAUTH_AT_CACHE.invalidate((provider, acc.id, old_rt))
+                IMAP_OAUTH_AT_CACHE.put((provider, acc.id, new_rt), access, 3300.0)
+            return access, False
+
+    def factory(acc: AccountConfig) -> IMAPClient:
+        access, from_cache = _acquire_token(acc)
         c = create_imap_client(acc, timeout=30)
-        c.oauth2_login(acc.username, access)
-        return c
+        try:
+            c.oauth2_login(acc.username, access)
+            return c
+        except Exception:
+            if not from_cache:
+                raise
+            try:
+                c.logout()
+            except Exception:
+                pass
+            IMAP_OAUTH_AT_CACHE.invalidate_prefix((provider, acc.id))
+            access, _ = _acquire_token(acc, bypass_cache=True)
+            c2 = create_imap_client(acc, timeout=30)
+            c2.oauth2_login(acc.username, access)
+            return c2
     return factory

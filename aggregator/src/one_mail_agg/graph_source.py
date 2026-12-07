@@ -10,6 +10,7 @@ _STOCK_REQUESTS_GET = requests.get
 
 from .config import AccountConfig, Config
 from .state import SyncState
+from .token_cache import GRAPH_AT_CACHE
 from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from_config
 from .normalize import normalize_message
 from .uploader import upload_emails
@@ -84,21 +85,31 @@ def graph_access_token(oauth: dict, on_rotated=None) -> str:
     return data["access_token"]
 
 
-def graph_access_token_locked(account: AccountConfig, config: Config | None) -> str:
-    """锁内兑换 Graph access token：先回读 config.json 的最新 RT，再兑换。
+_GRAPH_AT_TTL_SECONDS = 3300.0
 
-    Graph 卡没有 IMAP 长连（走 60s 轮询），但与 IDLE/轮询/mutation 同进程：并发
-    兑换同一 RT 会让其中一份立刻失效，故同样走进程级 redemption_lock。
-    """
+
+def graph_access_token_locked(account: AccountConfig, config: Config | None) -> str:
+    """锁内兑换并缓存 Graph access token（55m TTL），过期或 401 时才重兑 RT。"""
     with redemption_lock(account.id):
         refresh_rt_from_config(config, account)
-        return graph_access_token(
-            account.oauth,
+        oauth = account.oauth or {}
+        old_rt = str(oauth.get("refresh_token") or "")
+        cache_key = ("graph", account.id, old_rt)
+        cached = GRAPH_AT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        token = graph_access_token(
+            oauth,
             make_rotated_callback(
                 config if (config is not None and (config.config_path or account.user_managed)) else None,
                 account,
             ),
         )
+        new_rt = str(oauth.get("refresh_token") or old_rt)
+        if new_rt != old_rt:
+            GRAPH_AT_CACHE.invalidate(cache_key)
+        GRAPH_AT_CACHE.put(("graph", account.id, new_rt), token, _GRAPH_AT_TTL_SECONDS)
+        return token
 
 
 def graph_uid_key(account: AccountConfig, folder: str, msg_id: str) -> str:
@@ -395,12 +406,9 @@ def fetch_graph_messages(
     return fetched, oversize_ids
 
 
-def sync_graph(account: AccountConfig, config: Config, state: SyncState,
-               config_path: str | None = None) -> dict:
-    if not account.oauth:
-        raise ValueError(f"graph account {account.id} requires oauth configuration")
-
-    access_token = graph_access_token_locked(account, config)
+def _sync_graph_once(
+    access_token: str, account: AccountConfig, config: Config, state: SyncState,
+) -> dict:
     folders = account.folders or ["INBOX"]
     targets, discovered_rows = _resolve_graph_folder_targets(access_token, account, folders)
     maybe_sync_graph_folder_catalog(
@@ -464,3 +472,19 @@ def sync_graph(account: AccountConfig, config: Config, state: SyncState,
             state.add_pop3_seen_many(account.id, folder, processed_ids)
 
     return {"synced": total_synced, "dropped": total_dropped, "protocol": "graph"}
+
+
+def sync_graph(account: AccountConfig, config: Config, state: SyncState,
+               config_path: str | None = None) -> dict:
+    if not account.oauth:
+        raise ValueError(f"graph account {account.id} requires oauth configuration")
+
+    access_token = graph_access_token_locked(account, config)
+    try:
+        return _sync_graph_once(access_token, account, config, state)
+    except requests.HTTPError as error:
+        if error.response is None or error.response.status_code != 401:
+            raise
+        GRAPH_AT_CACHE.invalidate_prefix(("graph", account.id))
+        refreshed = graph_access_token_locked(account, config)
+        return _sync_graph_once(refreshed, account, config, state)

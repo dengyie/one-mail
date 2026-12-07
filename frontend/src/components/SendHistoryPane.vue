@@ -48,7 +48,7 @@ const props = defineProps({
 
 const { t } = useScopedI18n('components.SendHistory')
 
-const AUTO_REFRESH_MS = 15000
+const AUTO_REFRESH_MS = 45000
 
 const q = ref('')
 const dateRange = ref(null)

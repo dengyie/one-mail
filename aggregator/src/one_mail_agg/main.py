@@ -61,8 +61,10 @@ _OUTLOOK_ALIAS_HOSTS = frozenset({
     "outlook.office.com",
 })
 
+_USER_ACCOUNTS_REFRESH_SECONDS = 180.0
 _cached_user_accounts: list[AccountConfig] = []
 _user_accounts_loaded: bool = False
+_user_accounts_fetched_at: float = 0.0
 _user_accounts_consecutive_errors: int = 0
 _user_accounts_last_error: str | None = None
 _POLL_STATUS_SENT: dict[str, tuple[str | None, float]] = {}
@@ -71,10 +73,11 @@ _SEEN_DUPLICATE_KEYS: set[tuple[str, tuple]] = set()
 
 def _clear_user_accounts_cache() -> None:
     """Helper for testing: reset the in-memory user accounts cache."""
-    global _cached_user_accounts, _user_accounts_loaded
+    global _cached_user_accounts, _user_accounts_loaded, _user_accounts_fetched_at
     global _user_accounts_consecutive_errors, _user_accounts_last_error
     _cached_user_accounts = []
     _user_accounts_loaded = False
+    _user_accounts_fetched_at = 0.0
     _user_accounts_consecutive_errors = 0
     _user_accounts_last_error = None
     _POLL_STATUS_SENT.clear()
@@ -86,8 +89,9 @@ def _canonical_collision_host(host: str) -> str:
     return "outlook.office365.com" if h in _OUTLOOK_ALIAS_HOSTS else h
 
 
-def get_merged_accounts(config, state, *, quota_gate: D1QuotaGate | None = None):
-    global _cached_user_accounts, _user_accounts_loaded
+def get_merged_accounts(config, state, *, quota_gate: D1QuotaGate | None = None,
+                        min_fetch_interval: float = 0.0):
+    global _cached_user_accounts, _user_accounts_loaded, _user_accounts_fetched_at
     global _user_accounts_consecutive_errors, _user_accounts_last_error
 
     def collision_key(a):
@@ -99,56 +103,48 @@ def get_merged_accounts(config, state, *, quota_gate: D1QuotaGate | None = None)
     seen_ids = {a.id for a in accounts}
     user_account_ids: set[str] = set()
 
-    try:
-        if fetch_user_accounts is _STOCK_FETCH_USER_ACCOUNTS:
-            user_accounts = fetch_user_accounts(
-                config.worker_base_url,
-                config.admin_token,
-                raise_on_error=True,
-            )
-        else:
-            try:
+    if (min_fetch_interval > 0 and _user_accounts_loaded
+            and (time.monotonic() - _user_accounts_fetched_at) < min_fetch_interval):
+        user_accounts = list(_cached_user_accounts)
+    else:
+        try:
+            if fetch_user_accounts is _STOCK_FETCH_USER_ACCOUNTS:
                 user_accounts = fetch_user_accounts(
-                    config.worker_base_url,
-                    config.admin_token,
-                    raise_on_error=True,
-                )
-            except TypeError as type_err:
-                if "raise_on_error" not in str(type_err):
-                    raise
-                user_accounts = fetch_user_accounts(config.worker_base_url, config.admin_token)
-        _cached_user_accounts = list(user_accounts)
-        _user_accounts_loaded = True
-        _user_accounts_last_error = None
-        if _user_accounts_consecutive_errors > 0:
-            log.info(
-                "fetch user mail_accounts recovered after %d failure(s); loaded %d account(s)",
-                _user_accounts_consecutive_errors,
-                len(_cached_user_accounts),
-            )
-            _user_accounts_consecutive_errors = 0
-    except Exception as exc:
-        _user_accounts_consecutive_errors += 1
-        _user_accounts_last_error = str(exc)[:300]
-        retry_at = quota_retry_at(exc)
-        if retry_at is not None and quota_gate is not None:
-            quota_gate.record(retry_at)
-        if _user_accounts_loaded:
-            if _user_accounts_consecutive_errors == 1 or _user_accounts_consecutive_errors % 10 == 0:
-                log.warning(
-                    "fetch user mail_accounts failed (%s, failures=%d); retaining %d cached user account(s)",
-                    exc,
-                    _user_accounts_consecutive_errors,
-                    len(_cached_user_accounts),
-                )
-            user_accounts = list(_cached_user_accounts)
-        else:
-            log.error(
-                "fetch user mail_accounts cold-start error (%s, failures=%d)",
-                exc,
-                _user_accounts_consecutive_errors,
-            )
-            user_accounts = []
+                    config.worker_base_url, config.admin_token, raise_on_error=True)
+            else:
+                try:
+                    user_accounts = fetch_user_accounts(
+                        config.worker_base_url, config.admin_token, raise_on_error=True)
+                except TypeError as type_err:
+                    if "raise_on_error" not in str(type_err):
+                        raise
+                    user_accounts = fetch_user_accounts(config.worker_base_url, config.admin_token)
+            _cached_user_accounts = list(user_accounts)
+            _user_accounts_loaded = True
+            _user_accounts_fetched_at = time.monotonic()
+            _user_accounts_last_error = None
+            if _user_accounts_consecutive_errors > 0:
+                log.info(
+                    "fetch user mail_accounts recovered after %d failure(s); loaded %d account(s)",
+                    _user_accounts_consecutive_errors, len(_cached_user_accounts))
+                _user_accounts_consecutive_errors = 0
+        except Exception as exc:
+            _user_accounts_consecutive_errors += 1
+            _user_accounts_last_error = str(exc)[:300]
+            retry_at = quota_retry_at(exc)
+            if retry_at is not None and quota_gate is not None:
+                quota_gate.record(retry_at)
+            if _user_accounts_loaded:
+                if _user_accounts_consecutive_errors == 1 or _user_accounts_consecutive_errors % 10 == 0:
+                    log.warning(
+                        "fetch user mail_accounts failed (%s, failures=%d); retaining %d cached user account(s)",
+                        exc, _user_accounts_consecutive_errors, len(_cached_user_accounts))
+                user_accounts = list(_cached_user_accounts)
+            else:
+                log.error(
+                    "fetch user mail_accounts cold-start error (%s, failures=%d)",
+                    exc, _user_accounts_consecutive_errors)
+                user_accounts = []
 
     for ua in user_accounts:
         try:
@@ -314,7 +310,8 @@ def _poll_pass(config, state, now: float | None = None,
     allow_loopback_target(config.attachment_storage_url)
     flush_pending_rt_writebacks(config)
     if get_merged_accounts is _STOCK_GET_MERGED_ACCOUNTS:
-        accounts, user_account_ids = get_merged_accounts(config, state, quota_gate=quota_gate)
+        accounts, user_account_ids = get_merged_accounts(
+            config, state, quota_gate=quota_gate, min_fetch_interval=_USER_ACCOUNTS_REFRESH_SECONDS)
     else:
         accounts, user_account_ids = get_merged_accounts(config, state)
     _write_runtime_health(config, len(accounts))

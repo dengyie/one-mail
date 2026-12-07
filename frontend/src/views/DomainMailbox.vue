@@ -213,7 +213,7 @@ const loadCodes = async ({ background = false } = {}) => {
 
 const autoRefresh = ref(true)
 let timer = null
-const getRefreshIntervalMs = () => { const s = Number(configAutoRefreshInterval?.value) || 10; return Math.max(5000, s * 1000) }
+const getRefreshIntervalMs = () => { const s = Number(configAutoRefreshInterval?.value) || 30; return Math.max(30000, s * 1000) }
 const stopTimer = () => { if (timer) { clearInterval(timer); timer = null } }
 const startTimer = () => {
   stopTimer()

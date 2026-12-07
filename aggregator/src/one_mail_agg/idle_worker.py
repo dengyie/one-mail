@@ -39,7 +39,7 @@ _MAX_IDLE_SESSION_CYCLES = 15    # 默认 15 次唤醒周期置换（随 idle_re
 # NOOP 只是控制命令，120s 频度不触网易风控（不稳定降级路径本来就按 60s 轮询）。
 _NETEASE_NOOP_INTERVAL_SECONDS = 120
 _SECONDARY_FOLDER_SYNC_INTERVAL_SECONDS = 15.0  # 每 15 秒检查一次次要目录（如 Junk）：QQ 5s IDLE 唤醒下，垃圾箱延迟上界 60s→15s；仅到点才切目录，负载可忽略
-_D1_STATUS_HEARTBEAT_SECONDS = 900.0  # 15 分钟状态心跳，防高频 IDLE 探测打爆 Cloudflare D1 写入配额
+_D1_STATUS_HEARTBEAT_SECONDS = 3600.0  # 60 分钟状态心跳，防高频 IDLE 探测打爆 Cloudflare D1 写入配额
 
 _active_idle_workers: dict[str, "ImapIdleWorker"] = {}
 _idle_unsupported: dict[str, tuple] = {}
@@ -150,6 +150,7 @@ class ImapIdleWorker(threading.Thread):
 
         self._last_reported_error: str | None = None
         self._last_reported_at: float = time.monotonic()
+        self._initial_sync_done: bool = False
         self.last_progress_at: float = time.monotonic()
         self._stop_event = threading.Event()
         self._sync_lock = threading.Lock()
@@ -246,7 +247,8 @@ class ImapIdleWorker(threading.Thread):
                 mode_str = "IDLE monitoring" if has_idle else f"long-lived NOOP polling (interval={self.noop_poll_interval_seconds}s)"
                 log.info("Account %s connected for %s", self.account.id, mode_str)
                 try:
-                    r = self.do_sync(client, initial=True)
+                    r = self.do_sync(client, initial=not self._initial_sync_done)
+                    self._initial_sync_done = True
                     self.last_progress_at = time.monotonic()
                     log.info("Account %s initial %s sync complete: synced=%d dropped=%d",
                              self.account.id, "IDLE" if has_idle else "NOOP",

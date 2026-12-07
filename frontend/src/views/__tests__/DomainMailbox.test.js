@@ -161,7 +161,7 @@ describe('DomainMailbox view contract and performance optimizations', () => {
   it('binds auto-refresh interval to global configAutoRefreshInterval', () => {
     expect(view).toContain('configAutoRefreshInterval')
     expect(view).toContain('const getRefreshIntervalMs = () =>')
-    expect(view).toContain('Math.max(5000, s * 1000)')
+    expect(view).toContain('Math.max(30000, s * 1000)')
     expect(view).toContain('watch(configAutoRefreshInterval, () =>')
   })
 })
