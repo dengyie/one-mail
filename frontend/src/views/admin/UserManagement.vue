@@ -58,10 +58,10 @@ const fetchData = async () => {
             `/admin/users`
             + `?limit=${pageSize.value}`
             + `&offset=${(page.value - 1) * pageSize.value}`
-            + (userQuery.value ? `&query=${userQuery.value}` : '')
+            + (userQuery.value ? `&query=${encodeURIComponent(userQuery.value)}` : '')
         );
         data.value = results;
-        if (userCount > 0) {
+        if (typeof userCount === 'number') {
             count.value = userCount;
         }
     } catch (error) {
@@ -119,6 +119,7 @@ const deleteUser = async () => {
         });
         message.success(t('success'));
         showDeleteUser.value = false;
+        await fetchData();
     } catch (error) {
         console.log(error)
         message.error(error.message || "error");

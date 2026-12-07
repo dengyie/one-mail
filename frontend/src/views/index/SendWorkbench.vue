@@ -177,6 +177,7 @@ const probeBadges = async () => {
 const startBadgeRefresh = () => {
   if (badgeTimer != null || typeof window === 'undefined' || componentDisposed) return
   badgeTimer = window.setInterval(() => {
+    if (!autoRefresh.value) return
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
     void probeBadges()
   }, BADGE_REFRESH_MS)
@@ -189,6 +190,7 @@ const stopBadgeRefresh = () => {
 }
 
 const handleVisibilityChange = () => {
+  if (!autoRefresh.value) return
   if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
     void probeBadges()
   }

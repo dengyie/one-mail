@@ -28,8 +28,7 @@ const ALLOWED_URI_REGEXP =
 // CSS constructs that can load a resource. @import is listed because it also
 // accepts a bare string -- `@import "https://..."` fetches without any url().
 const CSS_FETCHES = /url\(|image-set|image\(|cross-fade|element\(|@import/i;
-// A url(...) token or a bare string, either of which can name a resource.
-const CSS_TOKEN = /url\(\s*(['"]?)([^'")]*)\1\s*\)|(['"])([^'"]*)\3/g;
+const SAFE_NAV_HREF_SCHEME = /^(?:https?:|mailto:|tel:|#)/i;
 const CSS_ESCAPE = /\\([0-9a-f]{1,6})[ \t\r\n\f]?|\\([^\r\n\f0-9a-f])/gi;
 const CSS_ESCAPED_IDENTIFIER =
     /@?(?:[-_a-z0-9]|\\(?:[0-9a-f]{1,6}[ \t\r\n\f]?|[^\r\n\f0-9a-f]))+/gi;
@@ -101,26 +100,159 @@ function srcsetIsLocal(value) {
 }
 
 /**
+ * Read a CSS quoted string starting at `start` (pointing at `"` or `'`).
+ * Handles backslash escapes cleanly so escaped quotes do not terminate early.
+ */
+function readCssQuotedString(text, start) {
+    const quote = text[start];
+    let i = start + 1;
+    let rawInner = '';
+    while (i < text.length) {
+        const ch = text[i];
+        if (ch === '\\' && i + 1 < text.length) {
+            rawInner += ch + text[i + 1];
+            i += 2;
+            continue;
+        }
+        if (ch === quote) {
+            return { closed: true, end: i + 1, quote, rawInner };
+        }
+        rawInner += ch;
+        i += 1;
+    }
+    return { closed: false, end: text.length, quote, rawInner };
+}
+
+/**
  * Replaces every resource reference in a chunk of CSS that cannot be proven
- * local. Tokens are substituted in place rather than whole declarations
- * dropped, so the surrounding rule structure survives.
+ * local using a linear scanner (no regex quote/paren truncation bypasses).
+ * Fails closed on unclosed strings/parens in CSS containing resource constructs.
  */
 function blockCssUrls(cssText, onBlocked) {
-    const normalizedCssText = normalizeCssFetchIdentifiers(cssText);
-    if (!CSS_FETCHES.test(normalizedCssText)) {
+    const normalized = normalizeCssFetchIdentifiers(cssText);
+    if (!CSS_FETCHES.test(normalized)) {
         return cssText;
     }
-    return normalizedCssText.replace(CSS_TOKEN, (match, urlQuote, urlValue, strQuote, strValue) => {
-        const isUrlToken = urlValue !== undefined;
-        const token = isUrlToken ? urlValue : strValue;
-        if (provablyLocal(token)) {
-            return match;
+
+    let out = '';
+    let i = 0;
+    const len = normalized.length;
+
+    const skipWsAndComments = (pos) => {
+        let p = pos;
+        while (p < len) {
+            if (/\s/.test(normalized[p])) {
+                p += 1;
+                continue;
+            }
+            if (normalized[p] === '/' && normalized[p + 1] === '*') {
+                const close = normalized.indexOf('*/', p + 2);
+                if (close === -1) return len;
+                p = close + 2;
+                continue;
+            }
+            break;
         }
-        onBlocked();
-        return isUrlToken
-            ? `url(${urlQuote}${TRANSPARENT_PIXEL}${urlQuote})`
-            : `${strQuote}${TRANSPARENT_PIXEL}${strQuote}`;
-    });
+        return p;
+    };
+
+    while (i < len) {
+        if (normalized[i] === '/' && normalized[i + 1] === '*') {
+            const close = normalized.indexOf('*/', i + 2);
+            if (close === -1) {
+                out += normalized.slice(i);
+                break;
+            }
+            out += normalized.slice(i, close + 2);
+            i = close + 2;
+            continue;
+        }
+
+        const isWordStart = i === 0 || !/[a-z0-9_-]/i.test(normalized[i - 1]);
+        if (isWordStart && normalized.slice(i, i + 4).toLowerCase() === 'url(') {
+            const argStart = skipWsAndComments(i + 4);
+            if (argStart < len && (normalized[argStart] === '"' || normalized[argStart] === "'")) {
+                const str = readCssQuotedString(normalized, argStart);
+                if (!str.closed) {
+                    onBlocked();
+                    return `${out}url(${str.quote}${TRANSPARENT_PIXEL}${str.quote})`;
+                }
+                const afterStr = skipWsAndComments(str.end);
+                if (afterStr < len && normalized[afterStr] === ')') {
+                    const decoded = decodeCssEscapes(str.rawInner);
+                    if (provablyLocal(decoded)) {
+                        out += normalized.slice(i, afterStr + 1);
+                    } else {
+                        onBlocked();
+                        out += `url(${str.quote}${TRANSPARENT_PIXEL}${str.quote})`;
+                    }
+                    i = afterStr + 1;
+                    continue;
+                }
+            } else {
+                let p = argStart;
+                let rawInner = '';
+                while (p < len) {
+                    if (normalized[p] === '\\' && p + 1 < len) {
+                        rawInner += normalized[p] + normalized[p + 1];
+                        p += 2;
+                        continue;
+                    }
+                    if (normalized[p] === '/' && normalized[p + 1] === '*') {
+                        const close = normalized.indexOf('*/', p + 2);
+                        if (close === -1) { p = len; break; }
+                        p = close + 2;
+                        continue;
+                    }
+                    if (normalized[p] === ')') {
+                        const decoded = decodeCssEscapes(rawInner.trim());
+                        if (provablyLocal(decoded)) {
+                            out += normalized.slice(i, p + 1);
+                        } else {
+                            onBlocked();
+                            out += `url(${TRANSPARENT_PIXEL})`;
+                        }
+                        i = p + 1;
+                        p = -1;
+                        break;
+                    }
+                    if (normalized[p] === '"' || normalized[p] === "'") {
+                        rawInner += normalized[p];
+                        p += 1;
+                        continue;
+                    }
+                    rawInner += normalized[p];
+                    p += 1;
+                }
+                if (p === -1) continue;
+            }
+            // Unclosed or malformed url(...) — fail closed.
+            onBlocked();
+            return `${out}url(${TRANSPARENT_PIXEL})`;
+        }
+
+        if (normalized[i] === '"' || normalized[i] === "'") {
+            const str = readCssQuotedString(normalized, i);
+            if (!str.closed) {
+                onBlocked();
+                return `${out}${str.quote}${TRANSPARENT_PIXEL}${str.quote}`;
+            }
+            const decoded = decodeCssEscapes(str.rawInner);
+            if (provablyLocal(decoded)) {
+                out += normalized.slice(i, str.end);
+            } else {
+                onBlocked();
+                out += `${str.quote}${TRANSPARENT_PIXEL}${str.quote}`;
+            }
+            i = str.end;
+            continue;
+        }
+
+        out += normalized[i];
+        i += 1;
+    }
+
+    return out;
 }
 
 let purifier = null;
@@ -151,6 +283,12 @@ function getPurifier() {
             return;
         }
         if (data.attrName === 'href' && NAVIGATION_HREF_ELEMENTS.has(node.tagName)) {
+            const normalizedHref = String(data.attrValue ?? '').replace(/[\u0000-\u0020\u007f]+/g, '').trim();
+            if (normalizedHref && SAFE_NAV_HREF_SCHEME.test(normalizedHref)) {
+                return;
+            }
+            blockedCount += 1;
+            data.keepAttr = false;
             return;
         }
         const isSrcset = data.attrName === 'srcset' || data.attrName === 'imagesrcset';

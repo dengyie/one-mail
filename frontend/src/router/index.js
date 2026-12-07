@@ -148,6 +148,11 @@ const router = createRouter({
             component: loadAdminView
         },
         {
+            path: '/admin/mails',
+            alias: '/:lang/admin/mails',
+            component: loadAdminView
+        },
+        {
             path: '/admin/users',
             alias: '/:lang/admin/users',
             component: loadAdminView

@@ -36,12 +36,12 @@ describe('request ownership at the HTTP boundary', () => {
     expect(ctx.state[credential].value).toBe('new-session')
     expect(ctx.push).not.toHaveBeenCalled()
   })
-  it('strips only a failed attached admin credential from the current user', async () => {
+  it('drops an expired user token and preserves attached adminAuth on dual-header unified 401', async () => {
     ctx.state.userJwt.value = 'user-a'; ctx.state.adminAuth.value = 'admin-a'
     ctx.request.mockImplementation(async (url, config) => ({ status: 401, data: {}, config: { ...config, url } }))
     await expect(api.unified.getEmail('mail-a')).rejects.toThrow('401')
-    expect(ctx.state.userJwt.value).toBe('user-a')
-    expect(ctx.state.adminAuth.value).toBe('')
+    expect(ctx.state.userJwt.value).toBe('')
+    expect(ctx.state.adminAuth.value).toBe('admin-a')
     expect(ctx.push).not.toHaveBeenCalled()
   })
   it('uses explicit key-creation credentials without mutating the session', async () => {

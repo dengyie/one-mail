@@ -19,7 +19,8 @@ export default defineConfig({
           if (id.includes('node_modules')) {
             if (id.includes('@wangeditor')) return 'vendor-editor';
             if (id.includes('naive-ui')) return 'vendor-naive-ui';
-            if (id.includes('mail-parser-wasm') || id.includes('postal-mime')) return 'vendor-mail-parser';
+            if (id.includes('mail-parser-wasm')) return 'vendor-mail-parser-wasm';
+            if (id.includes('postal-mime')) return 'vendor-postal-mime';
             if (id.includes('highlight.js') || id.includes('marked') || id.includes('dompurify')) return 'vendor-markdown';
             if (id.includes('/vue/') || id.includes('\\vue\\') || id.includes('vue-router') || id.includes('vue-i18n') || id.includes('@vueuse')) {
               return 'vendor-vue';

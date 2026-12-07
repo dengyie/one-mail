@@ -169,11 +169,22 @@ export const createSettingsApi = (apiRef) => {
         await apiRef.fetch('/user_api/bind_address', { method: 'POST' });
     };
 
+    const userChangePassword = async ({ oldPassword, newPassword }) => {
+        return apiRef.fetch('/user_api/change_password', {
+            method: 'POST',
+            body: JSON.stringify({
+                old_password: oldPassword,
+                new_password: newPassword,
+            }),
+        });
+    };
+
     return {
         getOpenSettings,
         getSettings,
         getUserOpenSettings,
         getUserSettings,
         bindUserAddress,
+        userChangePassword,
     };
 };

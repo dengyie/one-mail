@@ -46,14 +46,15 @@ const saveKey = () => {
 
 const testKey = async () => {
   if (testing.value) return
-  if (!unifiedApiKey.value.trim()) {
+  const candidate = keyInput.value.trim()
+  if (!candidate) {
     message.error(t('settings.required'))
     return
   }
   const controller = props.beginRequest('test')
   testing.value = true
   try {
-    await api.unified.count({}, { signal: controller.signal })
+    await api.unified.testApiKey(candidate, { signal: controller.signal })
     if (!props.currentRequest('test', controller)) return
     emit('connectionChange', true)
     message.success(t('settings.testOk'))

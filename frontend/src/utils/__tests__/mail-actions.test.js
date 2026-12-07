@@ -105,15 +105,33 @@ describe('buildReplyModel / buildForwardModel quoting pipeline', () => {
             account_id: 'local',
             provider_thread_id: 'not-a-gmail-thread',
         }, 'Re');
-        expect(reply.replyAccountId).toBeUndefined();
-        expect(reply.providerThreadId).toBeUndefined();
+        expect(reply.replyAccountId).toBe('');
+        expect(reply.providerThreadId).toBe('');
         expect(reply.replyToEmailId).toBe('mail-2');
     });
 
-    it('omits threading fields when the original mail has no Message-ID', () => {
+    it('clears optional threading fields when the original mail has no Message-ID', () => {
         const reply = buildReplyModel(firstMail('<p>hi</p>'), 'Re');
-        expect(reply.inReplyTo).toBeUndefined();
-        expect(reply.references).toBeUndefined();
+        expect(reply.inReplyTo).toBe('');
+        expect(reply.references).toEqual([]);
+    });
+
+    it('clears recipient and threading fields in buildForwardModel and keeps raw plain text', () => {
+        const forward = buildForwardModel({
+            ...firstMail(undefined),
+            message: undefined,
+            text: '<b>hi & bye</b>',
+            messageId: '<m@example.com>',
+        }, 'Fwd');
+        expect(forward.toName).toBe('');
+        expect(forward.toMail).toBe('');
+        expect(forward.inReplyTo).toBe('');
+        expect(forward.references).toEqual([]);
+        expect(forward.replyToEmailId).toBe('');
+        expect(forward.providerThreadId).toBe('');
+        expect(forward.replyAccountId).toBe('');
+        expect(forward.contentType).toBe('text');
+        expect(forward.content).toBe('<b>hi & bye</b>');
     });
 
     it('escapes plain-text bodies instead of treating them as HTML', () => {

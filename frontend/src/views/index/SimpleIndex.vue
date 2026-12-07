@@ -31,6 +31,7 @@ const currentAutoRefreshInterval = ref(Number(configAutoRefreshInterval.value) |
 const timer = ref(null)
 let mailRequestSeq = 0;
 let simpleMounted = false;
+let disposed = false;
 
 watch(configAutoRefreshInterval, (newInterval) => {
     currentAutoRefreshInterval.value = Number(newInterval) || 10
@@ -70,7 +71,7 @@ const fetchMails = async ({ withCount = true } = {}) => {
         const { results, count } = await api.fetch(`/api/mails?limit=1&offset=${currentPage.value - 1}&with_count=${withCount ? 1 : 0}`)
         const rawMail = results && results.length > 0 ? results[0] : null
         const nextMail = rawMail ? await processItem(rawMail) : null;
-        if (requestId !== mailRequestSeq) {
+        if (disposed || requestId !== mailRequestSeq) {
             if (nextMail) revokeProcessedItemUrls(nextMail);
             return;
         }
@@ -79,7 +80,7 @@ const fetchMails = async ({ withCount = true } = {}) => {
         }
         replaceCurrentMail(nextMail);
     } catch (error) {
-        if (requestId !== mailRequestSeq) return;
+        if (disposed || requestId !== mailRequestSeq) return;
         console.error('Failed to fetch mails:', error)
         message.error('获取邮件失败')
     }
@@ -154,11 +155,14 @@ const onVisibilityChange = () => {
 
 onMounted(async () => {
     await api.getSettings()
+    if (disposed) return
     simpleMounted = true
     await fetchMails()
+    if (disposed) return
 
     // 启动自动刷新
     timer.value = setInterval(async () => {
+        if (disposed) return
         // 隐藏标签页不轮询：省 D1 rows_read，也避免用户没在看时的无效请求。
         if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
         if (!isFirstPage.value) {
@@ -177,8 +181,10 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+    disposed = true;
     mailRequestSeq += 1;
     clearInterval(timer.value);
+    timer.value = null;
     if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange)
     }

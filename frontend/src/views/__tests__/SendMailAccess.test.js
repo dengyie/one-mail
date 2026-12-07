@@ -9,7 +9,8 @@ describe('SendMail access control contracts', () => {
     // 必须引入 adminAuth 并计算管理员身份
     expect(sendMailView).toContain('const { settings, sendMailModel, userSettings, userJwt, adminAuth } = useGlobalState()')
     expect(sendMailView).toContain('const isAdmin = computed(() => Boolean(userSettings.value?.is_admin || adminAuth.value))')
-    expect(sendMailView).toContain('const hasSendPermission = computed(() => isAdmin.value || (settings.value.send_balance && settings.value.send_balance > 0))')
+    expect(sendMailView).toContain('const hasSendPermission = computed(() => isAdmin.value || Boolean(effectiveExternalAccount.value) || (settings.value.send_balance && settings.value.send_balance > 0))')
+    expect(sendMailView).toContain('v-else-if="settings.address || externalAccounts.length > 0"')
   })
 
   it('gates the send composition form on hasSendPermission and shows unlimited quota for admins', () => {

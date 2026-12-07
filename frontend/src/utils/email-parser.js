@@ -17,6 +17,21 @@ function revokeBlobUrl(url) {
     URL.revokeObjectURL(url);
 }
 
+const SAFE_IMAGE_MIME = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/gif',
+    'image/webp',
+]);
+
+function normalizeMimeType(raw) {
+    return String(raw || '').split(';')[0].trim().toLowerCase();
+}
+
+function normalizeContentId(raw) {
+    return String(raw || '').replace(/^<|>$/g, '').trim();
+}
+
 export function revokeProcessedItemUrls(item) {
     if (!item || !Array.isArray(item.attachments)) return;
     for (const attachment of item.attachments) {
@@ -57,17 +72,20 @@ export async function processItem(item) {
             }
         }
         item.attachments = parsedEmail.attachments?.map((a_item) => {
+            const normalizedMime = normalizeMimeType(a_item.content_type);
+            const isSafeImage = SAFE_IMAGE_MIME.has(normalizedMime);
             const blob = new Blob(
                 [a_item.content],
-                { type: a_item.content_type || 'application/octet-stream' }
+                { type: isSafeImage ? normalizedMime : 'application/octet-stream' }
             );
             const blob_url = URL.createObjectURL(blob);
-            if (a_item.content_id && a_item.content_id.length > 0) {
-                item.message = item.message.replace(`cid:${a_item.content_id}`, blob_url);
+            const cid = normalizeContentId(a_item.content_id);
+            if (isSafeImage && cid.length > 0 && typeof item.message === 'string') {
+                item.message = item.message.replaceAll(`cid:${cid}`, blob_url);
             }
             return {
-                id: a_item.content_id || Math.random().toString(36).substring(2, 15),
-                filename: a_item.filename || a_item.content_id || "",
+                id: cid || Math.random().toString(36).substring(2, 15),
+                filename: a_item.filename || cid || "",
                 size: humanFileSize(a_item.content?.length || 0),
                 url: blob_url,
                 blob: blob
@@ -97,17 +115,20 @@ export async function processItem(item) {
         item.message = parsedEmail.html || parsedEmail.text || item.raw;
         item.text = parsedEmail.text || '';
         item.attachments = parsedEmail.attachments?.map((a_item) => {
+            const normalizedMime = normalizeMimeType(a_item.mimeType);
+            const isSafeImage = SAFE_IMAGE_MIME.has(normalizedMime);
             const blob = new Blob(
                 [a_item.content],
-                { type: a_item.mimeType || 'application/octet-stream' }
+                { type: isSafeImage ? normalizedMime : 'application/octet-stream' }
             );
             const blob_url = URL.createObjectURL(blob)
-            if (a_item.contentId && a_item.contentId.length > 0) {
-                item.message = item.message.replace(`cid:${a_item.contentId}`, blob_url);
+            const cid = normalizeContentId(a_item.contentId);
+            if (isSafeImage && cid.length > 0 && typeof item.message === 'string') {
+                item.message = item.message.replaceAll(`cid:${cid}`, blob_url);
             }
             return {
-                id: a_item.contentId || Math.random().toString(36).substring(2, 15),
-                filename: a_item.filename || a_item.contentId || "",
+                id: cid || Math.random().toString(36).substring(2, 15),
+                filename: a_item.filename || cid || "",
                 size: humanFileSize(a_item.content?.length || 0),
                 url: blob_url,
                 blob: blob

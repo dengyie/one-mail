@@ -43,6 +43,8 @@ import { useMessage } from 'naive-ui'
 
 import { api } from '../api'
 import { useGlobalState } from '../store'
+import { getRouterPathWithLang } from '../utils'
+import { isMutationPending } from '../utils/unified-provider-mutations'
 
 const props = defineProps({
   email: {
@@ -89,7 +91,7 @@ const folderOptions = computed(() => folders.value
     value: folder.id,
   })))
 
-const { userJwt, adminAuth, unifiedApiKey } = useGlobalState()
+const { userJwt, adminAuth, unifiedApiKey, preferredLocale } = useGlobalState()
 let controller = new AbortController()
 const current = scope => scope === controller && !scope.signal.aborted
 let folderRequestSeq = 0
@@ -139,7 +141,9 @@ const move = async () => {
     message.success(`已移动到 ${props.email.source_folder || '目标文件夹'}`)
     await loadFolders()
   } catch (error) {
-    if (current(scope)) message.error(error?.message || '移动失败')
+    if (!current(scope)) return
+    if (isMutationPending(error)) message.info(error.message)
+    else message.error(error?.message || '移动失败')
   } finally {
     if (current(scope)) moving.value = false
   }
@@ -154,9 +158,14 @@ const remove = async () => {
     await api.unified.deleteEmail(props.email.id, { signal: scope.signal })
     if (!current(scope)) return
     message.success('邮件已删除')
-    await router.push('/unified')
+    await router.push(getRouterPathWithLang('/unified', String(router.currentRoute?.value?.params?.lang || preferredLocale?.value || 'zh')))
   } catch (error) {
-    if (current(scope)) message.error(error?.message || '删除失败')
+    if (!current(scope)) return
+    if (isMutationPending(error)) {
+      message.info(error.message)
+      return
+    }
+    message.error(error?.message || '删除失败')
   } finally {
     if (current(scope)) deleting.value = false
   }

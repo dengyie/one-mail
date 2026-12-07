@@ -93,7 +93,7 @@ const safeMailMessage = computed(() =>
             <n-tag type="info">
                 FROM: {{ curMail.source }}
             </n-tag>
-            <n-tag v-if="showEMailTo" type="info">
+            <n-tag v-if="curMail.address" type="info">
                 TO: {{ curMail.address }}
             </n-tag>
             <iframe

@@ -1,5 +1,5 @@
 <script setup>
-import { useMessage } from 'naive-ui'
+import { NButton, NPopconfirm, useMessage } from 'naive-ui'
 import { ref, h, onMounted, watch } from 'vue';
 import { useScopedI18n } from '@/i18n/app'
 
@@ -48,10 +48,10 @@ const fetchData = async () => {
       `/admin/address_sender`
       + `?limit=${pageSize.value}`
       + `&offset=${(page.value - 1) * pageSize.value}`
-      + (addressQuery.value ? `&address=${addressQuery.value}` : '')
+      + (addressQuery.value ? `&address=${encodeURIComponent(addressQuery.value)}` : '')
     );
     data.value = results;
-    if (addressCount > 0) {
+    if (typeof addressCount === 'number') {
       count.value = addressCount;
     }
   } catch (error) {
@@ -107,8 +107,12 @@ const columns = [
         h(NPopconfirm,
           {
             onPositiveClick: async () => {
-              await api.fetch(`/admin/address_sender/${row.id}`, { method: 'DELETE' });
-              await fetchData();
+              try {
+                await api.fetch(`/admin/address_sender/${row.id}`, { method: 'DELETE' });
+                await fetchData();
+              } catch (error) {
+                message.error(error.message || "error");
+              }
             }
           },
           {

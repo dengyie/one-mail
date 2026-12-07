@@ -1529,7 +1529,7 @@ export const MESSAGE_REGISTRY = {
     "proxyNever": { "en": "Direct connection (no proxy)", "zh": "直连 (不使用代理)" },
     "smartConnectMode": { "en": "Smart connect (recommended)", "zh": "一键智能接入 (推荐)" },
     "manualMode": { "en": "Manual advanced setup", "zh": "手动高级配置" },
-    "emailPlaceholder": { "en": "e.g. mangoqwq@linux.do, myname@qq.com", "zh": "如：mangoqwq@linux.do, myname@qq.com" },
+    "emailPlaceholder": { "en": "e.g. mangoqwq{'@'}linux.do, myname{'@'}qq.com", "zh": "如：mangoqwq{'@'}linux.do, myname{'@'}qq.com" },
     "switchToOauth": { "en": "Switch to Outlook OAuth configuration", "zh": "点击切换至 Outlook OAuth 配置" },
     "switchToAgent": { "en": "Switch to Agent Mail setup", "zh": "切换至 Agent 邮箱接入" },
     "credentialPlaceholder": { "en": "Enter the mailbox authorization code or auth token", "zh": "输入邮箱授权码或认证令牌" },
@@ -1549,7 +1549,7 @@ export const MESSAGE_REGISTRY = {
     "agentMailIntro": { "en": "Agent Mail (agent.qq.com) has no password — it connects via OAuth. Run agently-cli auth login in a terminal and finish the browser authorization, then paste the resulting refresh_token below. The token is auto-renewed afterwards; no repeat action needed.", "zh": "Agent 邮箱（agent.qq.com）无密码，使用 OAuth 接入：在终端运行 agently-cli auth login 并完成浏览器授权后，把获得的 refresh_token 粘贴到下方。授权一次后由系统自动续期，无需重复操作。" },
     "agentMailRtLabel": { "en": "OAuth refresh_token", "zh": "OAuth refresh_token" },
     "agentMailRtRequired": { "en": "Paste the refresh_token produced by agently-cli auth login", "zh": "请粘贴 agently-cli auth login 获得的 refresh_token" },
-    "agentMailUsernameHint": { "en": "Agent Mail address must be xxx@agent.qq.com", "zh": "Agent 邮箱地址须为 xxx@agent.qq.com" },
+    "agentMailUsernameHint": { "en": "Agent Mail address must be xxx{'@'}agent.qq.com", "zh": "Agent 邮箱地址须为 xxx{'@'}agent.qq.com" },
     "credPlaceholderManual": { "en": "App-specific password or authorization code", "zh": "应用专用密码或授权码" },
     "outboundProxyLabel": { "en": "Outbound proxy policy", "zh": "出站代理策略" },
     "smtpHostLabel": { "en": "Outgoing SMTP host (optional)", "zh": "发件 SMTP 主机（选填）" },
@@ -1811,6 +1811,14 @@ export const MESSAGE_REGISTRY = {
     "attachmentsSubtitle": {
       "en": "Review attachment metadata and download available files from the unified inbox",
       "zh": "查看统一收件箱中的附件信息，并下载仍可用的文件"
+    },
+    "mailsTitle": {
+      "en": "Address Inbox Messages",
+      "zh": "指定邮箱收件列表"
+    },
+    "mailsSubtitle": {
+      "en": "Inspect and manage messages received by a specific managed address",
+      "zh": "按托管邮箱地址检索与管理对应的收件记录"
     },
     "unnamedAttachment": {
       "en": "Unnamed attachment",
@@ -2901,8 +2909,8 @@ export const MESSAGE_REGISTRY = {
       "zh": "邮箱正则表达式"
     },
     "userEmailFormatTip": {
-      "en": "Use regex to transform email. Example: ^(.+)@old\\.com$ with $1@new.com",
-      "zh": "使用正则转换邮箱。示例: ^(.+)@old\\.com$ 配合 $1@new.com"
+      "en": "Use regex to transform email. Example: ^(.+){'@'}old\\.com$ with $1{'@'}new.com",
+      "zh": "使用正则转换邮箱。示例: ^(.+){'@'}old\\.com$ 配合 $1{'@'}new.com"
     },
     "userEmailReplace": {
       "en": "Replace Template",
@@ -3772,8 +3780,8 @@ export const MESSAGE_REGISTRY = {
       "zh": "转发地址不能为空"
     },
     "forward_placeholder": {
-      "en": "forward@example.com",
-      "zh": "forward@example.com"
+      "en": "forward{'@'}example.com",
+      "zh": "forward{'@'}example.com"
     },
     "forwarding_rule_warning": {
       "en": "Each rule will run independently. Forward address needs to be a verified address.",

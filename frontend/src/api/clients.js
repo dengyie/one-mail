@@ -57,7 +57,7 @@ export const handleUnifiedUnauthorized = (r) => {
     if (!usedUserChannel && userJwt.value) return;
     if (!usedAdminChannel && adminAuth.value) return;
     if (usedUserChannel && usedAdminChannel) {
-        adminAuth.value = '';
+        userJwt.value = '';
         return;
     }
     if (usedUserChannel) {

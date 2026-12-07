@@ -40,16 +40,19 @@ describe('sanitizeHtmlMail', () => {
     });
 
     it('matches blockRemoteContent semantics exactly', () => {
-        // anchor hrefs are navigation (kept); blob: URLs are provably-local (kept)
+        // Safe navigation anchor hrefs (https:) and blob:/data:image <img> src are kept; remote <img> and blob: <a href> are stripped
         const input =
-            '<a href="blob:https://evil.example/ab">x</a>' +
+            '<a href="https://evil.example/page">x</a>' +
+            '<a href="blob:https://evil.example/ab">y</a>' +
+            '<img src="blob:https://evil.example/ab">' +
             '<img src="https://evil.example/remote.png">' +
             '<img src="data:image/gif;base64,AAAA">';
         const direct = blockRemoteContent(input);
         const viaHelper = sanitizeHtmlMail(input);
         expect(viaHelper).toEqual(direct);
-        // remote <img> src dropped placeholder, blob:+data image kept
-        expect(viaHelper.html).toMatch(/blob:https:\/\/evil\.example\/ab/);
+        expect(viaHelper.html).toMatch(/https:\/\/evil\.example\/page/);
+        expect(viaHelper.html).toContain('<img src="blob:https://evil.example/ab">');
+        expect(viaHelper.html).toContain('<a>y</a>');
         expect(viaHelper.html).toMatch(/data:image/g);
         expect(viaHelper.html).not.toMatch(/remote\.png/);
     });

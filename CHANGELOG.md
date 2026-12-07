@@ -8,6 +8,11 @@
 
 ## v1.11.0(main)
 
+- fix: |Full-Stack| 全栈深度 Review 后的三波次可靠性与安全加固（[PR #214](https://github.com/dengyie/one-mail/pull/214) Worker/DB、[PR #215](https://github.com/dengyie/one-mail/pull/215) Aggregator/SMTP Proxy/CI/Nginx，及本轮 Frontend/i18n Wave 3）：
+  - **Worker / DB（PR #214）**：修复管理认证与签名/限频边界、外部附件校验与 D1 索引效率迁移、统一收件箱与 Telegram 接口健壮性。
+  - **Aggregator / SMTP Proxy / CI / Nginx（PR #215）**：细分出站 SMTP 4xx 可重试与 5xx 终止失败，补齐 Sent 确定性 Message-ID 与重试前置对账、IDLE 外部 RT 变更隔离、SOCKS5 回环/DNS 与 fd 泄漏加固、RT WAL 链 `prev_rt` 校验、`fsync` 与重试计时器保留；加固 `smtp_proxy_server` 凭据校验、TLS 与明文 challenger、UID 索引/搜索/日期与非 root 容器信号；完善 `aggregator_deploy.yaml` 原子预检回滚、`mail-parser-wasm-worker.patch` 与 Nginx 安全响应头。
+  - **Frontend / i18n（Wave 3）**：限制 `email-parser.js` Blob 为安全图片 MIME 并清洗 `<cid>` 全局替换；重写 `remote-content-policy.js` 线性 CSS URL 扫描器并封堵危险 `href` 协议（`blob:`/`data:`/`javascript:`）；接入 `userChangePassword`、修复 `Admin.vue` 与 `DomainMailbox.vue` 鉴权与 Turnstile、外发支持纯外部账号、消除 `MailBox.vue` 跨页双请求并加固 `DomainMailbox`/`SimpleIndex` 生命周期、`useMailComposer` 改用惰性 `DOMParser`、转义全部 24 处 vue-i18n `@` 为 `{'@'}` 并补齐 `/admin/mails` 路由与全量编译门禁，拆分 `vendor-mail-parser-wasm` 与 `vendor-postal-mime` 构建分包。
+
 - refactor: |Full-Stack| 全项目深度 Code Review 与底层重构及线上高可靠加固（本地未提交变更；先完成 D1 迁移 `db/2026-12-06-outbound-attachments.sql` 与 Aggregator 部署，再发布 Worker 与 Frontend）：
   - **Worker 安全、契约与模块化**：加固管理员鉴权/签名校验、出站邮件与外部附件处理、D1 配额保护与 SQL 清理策略、Webhook 校验及分片联邦容错；将 `common.ts`、`send_mail_api.ts`、`federation.ts`、`mutation_jobs.ts`、`mail_accounts.ts` 等超大模块按职责拆分为单一职责子模块（全量文件 ≤ 600 行）。
   - **Aggregator & SMTP Proxy**：修复 `egress_guard.py`（补全 `connect_ex` 与 `same_family` IPv4/IPv6 防护及 `attachment_storage_url` 本地回环放行）、`attachment_fetch.py`（非回环强制 HTTPS 与 `trust_env=False`）、`network_guard.py`（拒绝单标签/内网后缀与私有 IP 重绑定域名）、OAuth RT 单机/跨线程串行锁与 `0600` 本地 WAL 持久化、`agently_source.py` / `graph_source.py` 批次字节上限、SMTP 确定性 `Message-ID` 与非回环强制 STARTTLS、Sent 对账收件人与时间精度修复、UIDVALIDITY 归零与 `.corrupt` 恢复、`storage_server.py` / `main.py` `SIGTERM` 优雅退出；加固 `smtp_proxy_server` 鉴权绑定与持久 `UIDVALIDITY`；拆分 6 个超大 Python 模块（均 ≤ 550 行）。

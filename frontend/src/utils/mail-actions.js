@@ -96,11 +96,11 @@ export function buildReplyModel(mail, _replyLabel) {
     content: safeContent
       ? `<p><br></p><blockquote>${safeContent}</blockquote><p><br></p>`
       : '',
-    ...(messageId ? { inReplyTo: messageId } : {}),
-    ...(references.length > 0 ? { references } : {}),
-    ...(threadId ? { providerThreadId: threadId } : {}),
-    ...(replyToEmailId ? { replyToEmailId } : {}),
-    ...(replyAccountId ? { replyAccountId } : {}),
+    inReplyTo: messageId || '',
+    references,
+    providerThreadId: threadId || '',
+    replyToEmailId: replyToEmailId || '',
+    replyAccountId: replyAccountId || '',
   };
 }
 
@@ -111,9 +111,17 @@ export function buildReplyModel(mail, _replyLabel) {
  * @returns {Object} Fields to assign onto sendMailModel
  */
 export function buildForwardModel(mail, forwardLabel) {
+  const isHtml = Boolean(mail.message);
   return {
+    toName: '',
+    toMail: '',
+    inReplyTo: '',
+    references: [],
+    replyToEmailId: '',
+    providerThreadId: '',
+    replyAccountId: '',
     subject: `${forwardLabel}: ${mail.subject}`,
-    contentType: mail.message ? 'html' : 'text',
-    content: sanitizeContent(mail),
+    contentType: isHtml ? 'html' : 'text',
+    content: isHtml ? sanitizeContent(mail) : String(mail.text || ''),
   };
 }

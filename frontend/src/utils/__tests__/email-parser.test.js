@@ -100,4 +100,42 @@ describe('email parser object URL lifecycle', () => {
     vi.doUnmock('mail-parser-wasm');
     vi.doUnmock('postal-mime');
   });
+
+  it('neutralizes non-image attachment Blob MIME types and replaces wrapped cid images globally', async () => {
+    vi.resetModules();
+    const blobTypes = [];
+    vi.stubGlobal('Blob', class FakeBlob {
+      constructor(_parts, opts) {
+        this.type = opts?.type;
+        blobTypes.push(opts?.type);
+      }
+    });
+    const RealURL = globalThis.URL;
+    let urlCounter = 0;
+    vi.stubGlobal('URL', class extends RealURL {
+      static createObjectURL() { return `blob:item-${++urlCounter}`; }
+      static revokeObjectURL() {}
+    });
+    vi.doMock('mail-parser-wasm', () => ({
+      parse_message: () => ({
+        sender: 'a@example.com',
+        subject: 'Subj',
+        body_html: '<img src="cid:img1"><img src="cid:img1"><a href="cid:evil">x</a>',
+        text: '',
+        attachments: [
+          { content_id: '<img1>', content_type: 'image/png; name=a.png', filename: 'a.png', content: new Uint8Array([1]) },
+          { content_id: '<evil>', content_type: 'text/html', filename: 'evil.html', content: new Uint8Array([2]) },
+        ],
+      }),
+    }));
+    vi.doMock('postal-mime', () => ({
+      default: { parse: async () => ({ messageId: '<m@e>' }) },
+    }));
+    const { processItem: parseWithMocks } = await import('../email-parser');
+    const item = await parseWithMocks({ raw: 'raw', source: 'inbox' });
+    expect(blobTypes).toEqual(['image/png', 'application/octet-stream']);
+    expect(item.message).toBe('<img src="blob:item-1"><img src="blob:item-1"><a href="cid:evil">x</a>');
+    vi.doUnmock('mail-parser-wasm');
+    vi.doUnmock('postal-mime');
+  });
 });

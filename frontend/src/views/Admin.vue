@@ -24,10 +24,11 @@ const AdminSendMail = defineAsyncComponent(() => import('./admin/SendMail.vue'))
 const UnknownSendMail = defineAsyncComponent(() => import('./admin/UnknownSendMail.vue'))
 const AccountHealth = defineAsyncComponent(() => import('./admin/AccountHealth.vue'))
 const AttachmentManagement = defineAsyncComponent(() => import('./admin/AttachmentManagement.vue'))
+const AdminMails = defineAsyncComponent(() => import('./admin/Mails.vue'))
 
 const {
   adminAuth, adminTab, loading,
-  showAdminPage, userSettings,
+  hasAdminCredential, userSettings,
   openSettings, userJwt
 } = useGlobalState()
 const message = useMessage()
@@ -72,6 +73,7 @@ const currentAdminView = computed(() => {
   if (p.includes('/admin/send-unknown')) return 'send_unknown'
   if (p.includes('/admin/health')) return 'health'
   if (p.includes('/admin/attachments')) return 'attachments'
+  if (p.includes('/admin/mails')) return 'mails'
   if (p.includes('/admin/accounts')) return 'accounts'
   
   // 兼容根据 store adminTab 渲染
@@ -85,6 +87,7 @@ const currentAdminView = computed(() => {
   if (adminTab.value === 'send_mail') return 'send_mail'
   if (adminTab.value === 'sendBox') return 'send_box'
   if (adminTab.value === 'sendUnknown') return 'send_unknown'
+  if (adminTab.value === 'mails') return 'mails'
   return 'accounts'
 })
 
@@ -97,7 +100,7 @@ onMounted(async () => {
 <template>
   <div v-if="userSettings.fetched" class="space-y-6">
     <!-- 1. 普通用户直接拦截 -->
-    <div v-if="userJwt && !userSettings.is_admin" class="p-8 bg-white/90 dark:bg-slate-900/90 rounded-3xl border border-slate-200/80 dark:border-slate-800/80 text-center max-w-md mx-auto my-12 shadow-sm">
+    <div v-if="userJwt && !userSettings.is_admin && !hasAdminCredential" class="p-8 bg-white/90 dark:bg-slate-900/90 rounded-3xl border border-slate-200/80 dark:border-slate-800/80 text-center max-w-md mx-auto my-12 shadow-sm">
       <div class="w-16 h-16 rounded-full bg-rose-500/10 text-rose-500 flex items-center justify-center mx-auto mb-4 text-2xl font-bold">
         <MailIcon name="shield" :size="25" />
       </div>
@@ -109,7 +112,7 @@ onMounted(async () => {
     </div>
 
     <!-- 2. 未登录访客密码弹窗 -->
-    <div v-else-if="!showAdminPage" class="p-8 bg-white/90 dark:bg-slate-900/90 rounded-3xl border border-slate-200/80 dark:border-slate-800/80 max-w-md mx-auto my-12 shadow-sm text-center">
+    <div v-else-if="!hasAdminCredential" class="p-8 bg-white/90 dark:bg-slate-900/90 rounded-3xl border border-slate-200/80 dark:border-slate-800/80 max-w-md mx-auto my-12 shadow-sm text-center">
       <div class="w-14 h-14 rounded-2xl bg-amber-500/10 text-amber-500 flex items-center justify-center mx-auto mb-4 text-2xl">
         <MailIcon name="key" :size="25" />
       </div>
@@ -267,6 +270,17 @@ onMounted(async () => {
           </div>
         </div>
         <AttachmentManagement />
+      </div>
+
+      <!-- 指定邮箱收件列表模块 -->
+      <div v-else-if="currentAdminView === 'mails'" class="settings-section space-y-6">
+        <div class="workspace-page-header">
+          <div>
+            <h2 class="text-xl font-bold text-slate-900 dark:text-white tracking-tight">{{ t('mailsTitle') }}</h2>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{{ t('mailsSubtitle') }}</p>
+          </div>
+        </div>
+        <AdminMails />
       </div>
 
     </div>

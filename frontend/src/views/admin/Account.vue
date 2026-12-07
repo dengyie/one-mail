@@ -195,7 +195,11 @@ const handleSorterChange = (sorter) => {
 const enableAddressPassword = computed(() => Boolean(openSettings.value?.enableAddressPassword))
 const columns = computed(() => createAccountColumns({
     t, sortBy, sortOrder, enableAddressPassword,
-    onViewMails: (row) => { adminMailTabAddress.value = row.name; adminTab.value = 'mails'; },
+    onViewMails: (row) => {
+        adminMailTabAddress.value = row.name;
+        adminTab.value = 'mails';
+        router.push(getRouterPathWithLang('/admin/mails', locale.value));
+    },
     onViewSendBox: (row, navigate) => {
         adminSendBoxTabAddress.value = row.name;
         adminTab.value = 'sendBox';

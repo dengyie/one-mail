@@ -9,11 +9,16 @@ export const hasSendMailContent = (content, contentType) => {
   if (typeof content !== 'string' || !content) return false
   if (contentType === 'text') return normalizeSendMailText(content).length > 0
 
-  const container = document.createElement('div')
-  container.innerHTML = content
-  container.querySelectorAll('script, style, noscript, template').forEach((node) => node.remove())
-  if (normalizeSendMailText(container.textContent ?? '').length > 0) return true
-  return Boolean(container.querySelector('img, audio, video, iframe, svg, canvas, table'))
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(content, 'text/html')
+    const root = doc.body
+    if (!root) return false
+    root.querySelectorAll('script, style, noscript, template').forEach((node) => node.remove())
+    if (normalizeSendMailText(root.textContent ?? '').length > 0) return true
+    return Boolean(root.querySelector('img, audio, video, iframe, svg, canvas, table'))
+  }
+
+  return normalizeSendMailText(content).length > 0
 }
 
 export const extractThreadingFields = (model) => {

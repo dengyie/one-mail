@@ -87,7 +87,7 @@ export function createAccountColumns({
                 children: [
                   { label: () => h(NButton, { text: true, onClick: () => onShowCredential(row) }, { default: () => t('showCredential') }) },
                   { label: () => h(NButton, { text: true, onClick: () => onViewMails(row) }, { default: () => t('viewMails') }), show: row.mail_count > 0 },
-                  { label: () => h(NButton, { text: true, onClick: () => onViewSendBox(row, false) }, { default: () => t('viewSendBox') }), show: row.send_count > 0 },
+                  { label: () => h(NButton, { text: true, onClick: () => onViewSendBox(row, true) }, { default: () => t('viewSendBox') }), show: row.send_count > 0 },
                   { label: () => h(NButton, { text: true, onClick: () => onClearInbox(row) }, { default: () => t('clearInbox') }), show: row.mail_count > 0 },
                   { label: () => h(NButton, { text: true, onClick: () => onClearSentItems(row) }, { default: () => t('clearSentItems') }), show: row.send_count > 0 },
                   { label: () => h(NButton, { text: true, onClick: () => onResetPassword(row) }, { default: () => t('resetPassword') }), show: enableAddressPassword.value },

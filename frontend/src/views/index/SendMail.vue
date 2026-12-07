@@ -35,9 +35,6 @@ const {
 
 const { settings, sendMailModel, userSettings, userJwt, adminAuth } = useGlobalState()
 const isAdmin = computed(() => Boolean(userSettings.value?.is_admin || adminAuth.value))
-const hasSendPermission = computed(() => isAdmin.value || (settings.value.send_balance && settings.value.send_balance > 0))
-const { t, locale } = useScopedI18n('views.index.SendMail')
-
 const externalAccounts = ref([])
 const selectedIdentity = ref('default')
 
@@ -63,6 +60,9 @@ const replyExternalAccount = computed(() => {
 const effectiveExternalAccount = computed(() =>
     replyExternalAccount.value || selectedExternalAccount.value
 )
+
+const hasSendPermission = computed(() => isAdmin.value || Boolean(effectiveExternalAccount.value) || (settings.value.send_balance && settings.value.send_balance > 0))
+const { t, locale } = useScopedI18n('views.index.SendMail')
 
 watch(() => replyExternalAccount.value?.id, (id) => {
     if (id) selectedIdentity.value = id
@@ -199,12 +199,20 @@ const removeAttachment = (file) => {
 }
 
 const identityOptions = computed(() => [
-    { label: settings.value.address, value: 'default' },
+    ...(settings.value.address ? [{ label: settings.value.address, value: 'default' }] : []),
     ...externalAccounts.value.map((account) => ({
         label: account.username,
         value: account.id,
     })),
 ])
+
+const syncDefaultIdentity = () => {
+    if (!settings.value.address && externalAccounts.value.length > 0 && selectedIdentity.value === 'default') {
+        selectedIdentity.value = externalAccounts.value[0].id
+    }
+}
+
+watch([() => settings.value.address, externalAccounts], syncDefaultIdentity)
 
 const resetComposeState = () => {
     sendMailModel.value = {
@@ -327,6 +335,7 @@ onMounted(async () => {
             try {
                 const res = await api.userMailAccounts.list()
                 externalAccounts.value = (res?.results || []).filter((account) => account.enabled && account.can_send)
+                syncDefaultIdentity()
             } catch { /* external accounts load failure does not block default identity */ }
         }
     } finally {
@@ -341,7 +350,7 @@ onMounted(async () => {
             <n-skeleton height="300px" class="rounded-2xl" />
         </div>
 
-        <div v-else-if="settings.address" class="space-y-4">
+        <div v-else-if="settings.address || externalAccounts.length > 0" class="space-y-4">
             <div class="composer-heading flex items-center justify-between gap-4 flex-wrap">
                 <div>
                     <h2 class="text-xl font-bold text-slate-900 dark:text-white tracking-tight">编写并发送邮件</h2>

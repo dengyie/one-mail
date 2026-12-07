@@ -2,6 +2,7 @@
 import MailIcon from '../components/ui/MailIcon.vue'
 import DomainCodesPanel from '../components/domain/DomainCodesPanel.vue'
 import DomainListToolbar from '../components/domain/DomainListToolbar.vue'
+import Turnstile from '../components/Turnstile.vue'
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
@@ -27,17 +28,22 @@ const isForbidden = computed(() => Boolean(userJwt.value && userSettings.value.f
 const isUnauthenticated = computed(() => Boolean(!isCheckingAuth.value && !hasAccess.value && !userJwt.value))
 
 const tmpAdminPassword = ref('')
+const cfToken = ref('')
+const turnstileRef = ref(null)
 const adminLoggingIn = ref(false)
 const handleAdminPasswordLogin = async () => {
   const pwd = tmpAdminPassword.value.trim()
   if (!pwd) { message.warning('请输入管理密码'); return }
   adminLoggingIn.value = true
   try {
-    await api.fetch('/open_api/admin_login', { method: 'POST', body: JSON.stringify({ password: await hashPassword(pwd) }) })
+    await api.fetch('/open_api/admin_login', { method: 'POST', body: JSON.stringify({ password: await hashPassword(pwd), cf_token: cfToken.value }) })
     adminAuth.value = pwd
     tmpAdminPassword.value = ''
     message.success('管理员认证成功')
-  } catch (e) { message.error(e.message || '管理密码错误') }
+  } catch (e) {
+    message.error(e.message || '管理密码错误')
+    turnstileRef.value?.refresh?.()
+  }
   finally { adminLoggingIn.value = false }
 }
 
@@ -114,7 +120,7 @@ const listSignature = computed(() => JSON.stringify(listParams.value))
 
 const loadList = async ({ background = false } = {}) => {
   if (!hasAccess.value || !domain.value || componentDisposed) return
-  if (background && backgroundListPending) return
+  if (background && (backgroundListPending || loading.value || loadingMore.value || emails.value.length > PAGE_SIZE)) return
   const requestId = ++listRequestSeq
   if (background) backgroundListPending = true
   else loading.value = true
@@ -190,7 +196,7 @@ const loadCodes = async ({ background = false } = {}) => {
   if (!hasAccess.value || componentDisposed) return
   const addr = addressOnly.value && fullAddress.value ? fullAddress.value : ''
   if (!addr && !domain.value) return
-  if (background && backgroundCodesPending) return
+  if (background && (backgroundCodesPending || codesLoading.value)) return
   const requestId = ++codesRequestSeq
   if (background) backgroundCodesPending = true
   else codesLoading.value = true
@@ -305,6 +311,7 @@ onBeforeUnmount(() => {
       <p class="text-xs text-slate-500">当前账号（{{ userSettings.user_email || '普通用户' }}）并非系统管理员。域名邮箱全域工作台目前仅供站长/管理员使用。若您知晓后台管理密码，可直接在下方验证提权。</p>
       <div class="space-y-3 pt-2 text-left">
         <n-input v-model:value="tmpAdminPassword" type="password" show-password-on="click" placeholder="请输入后台管理密码原地提权" @keyup.enter="handleAdminPasswordLogin" class="rounded-xl" />
+        <Turnstile ref="turnstileRef" v-if="openSettings.enableGlobalTurnstileCheck" v-model:value="cfToken" />
         <n-button type="primary" block :loading="adminLoggingIn" @click="handleAdminPasswordLogin" class="rounded-xl font-medium">验证密码并进入工作台</n-button>
         <div class="flex items-center justify-between pt-1">
           <n-button text size="small" @click="router.push(getRouterPathWithLang('/unified', locale))"><MailIcon name="arrow-left" :size="14" /> 返回收件箱</n-button>
@@ -319,6 +326,7 @@ onBeforeUnmount(() => {
       <p class="text-xs text-slate-500">域名邮箱全域工作台目前仅供站长/管理员使用。请登录管理员账号或输入后台管理密码。</p>
       <div class="space-y-3 pt-2 text-left">
         <n-input v-model:value="tmpAdminPassword" type="password" show-password-on="click" placeholder="请输入后台管理密码" @keyup.enter="handleAdminPasswordLogin" class="rounded-xl" />
+        <Turnstile ref="turnstileRef" v-if="openSettings.enableGlobalTurnstileCheck" v-model:value="cfToken" />
         <n-button type="primary" block :loading="adminLoggingIn" @click="handleAdminPasswordLogin" class="rounded-xl font-medium">验证密码并进入</n-button>
         <div class="text-center pt-2"><n-button text size="small" type="primary" @click="goToLogin">使用管理员账号登录 <MailIcon name="arrow-right" :size="14" /></n-button></div>
       </div>

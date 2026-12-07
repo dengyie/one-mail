@@ -63,14 +63,17 @@ const canGoNextMail = computed(() => {
   return idx < data.value.length - 1 || count.value > page.value * pageSize.value
 })
 
+let pendingPageSelect = null;
+let nextRefreshBackground = false;
+let disposed = false;
+
 const prevMail = async () => {
   if (!canGoPrevMail.value) return
   const idx = data.value.findIndex(mail => mail.id === curMail.value.id)
   if (idx > 0) curMail.value = data.value[idx - 1]
   else if (page.value > 1) {
-    page.value--
-    await refresh()
-    if (data.value.length > 0) curMail.value = data.value[data.value.length - 1]
+    pendingPageSelect = 'last';
+    page.value--;
   }
 }
 
@@ -79,9 +82,8 @@ const nextMail = async () => {
   const idx = data.value.findIndex(mail => mail.id === curMail.value.id)
   if (idx < data.value.length - 1) curMail.value = data.value[idx + 1]
   else if (count.value > page.value * pageSize.value) {
-    page.value++
-    await refresh()
-    if (data.value.length > 0) curMail.value = data.value[0]
+    pendingPageSelect = 'first';
+    page.value++;
   }
 }
 
@@ -99,9 +101,10 @@ const { t, locale } = useScopedI18n('components.MailBox')
 
 const setupAutoRefresh = async (autoRefresh) => {
   autoRefreshInterval.value = configAutoRefreshInterval.value;
-  if (autoRefresh) {
+  if (autoRefresh && !disposed) {
     clearInterval(timer.value);
     timer.value = setInterval(async () => {
+      if (disposed) return;
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (loading.value) return;
       autoRefreshInterval.value--;
@@ -121,7 +124,11 @@ watch([autoRefresh, configAutoRefreshInterval], async ([autoRefreshVal]) => {
 }, { immediate: true })
 
 watch([page, pageSize], async ([p, ps], [oldP, oldPs]) => {
-  if (p !== oldP || ps !== oldPs) await refresh();
+  if (p !== oldP || ps !== oldPs) {
+    const background = nextRefreshBackground;
+    nextRefreshBackground = false;
+    await refresh({ background });
+  }
 })
 
 let refreshRequestSeq = 0;
@@ -136,22 +143,28 @@ const refresh = async ({ background = false } = {}) => {
       item.checked = false;
       return await processItem(item);
     }));
-    if (requestId !== refreshRequestSeq) {
+    if (disposed || requestId !== refreshRequestSeq) {
       nextData.forEach(revokeProcessedItemUrls);
       return;
     }
     const previousData = rawData.value;
+    const targetSelect = pendingPageSelect;
+    pendingPageSelect = null;
     curMail.value = null;
     rawData.value = nextData;
     previousData.forEach(revokeProcessedItemUrls);
     if (page.value === 1 && typeof totalCount === 'number' && Number.isFinite(totalCount) && totalCount >= 0) {
       count.value = totalCount;
     }
-    if (!isMobile.value && !mailListView.value && data.value.length > 0) {
+    if (targetSelect === 'last' && data.value.length > 0) {
+      curMail.value = data.value[data.value.length - 1];
+    } else if (!isMobile.value && !mailListView.value && data.value.length > 0) {
+      curMail.value = data.value[0];
+    } else if (targetSelect === 'first' && data.value.length > 0) {
       curMail.value = data.value[0];
     }
   } catch (error) {
-    if (requestId !== refreshRequestSeq) return;
+    if (disposed || requestId !== refreshRequestSeq) return;
     message.error(error.message || "error");
     console.error(error);
   } finally {
@@ -160,7 +173,11 @@ const refresh = async ({ background = false } = {}) => {
 };
 
 const backFirstPageAndRefresh = async () => {
-  page.value = 1;
+  if (page.value !== 1) {
+    nextRefreshBackground = true;
+    page.value = 1;
+    return;
+  }
   await refresh({ background: true });
 }
 
@@ -241,19 +258,28 @@ const onVisibilityChange = () => {
 
 onMounted(async () => {
   await refresh();
+  if (disposed) return;
   isFirstMount = false;
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
 });
 onActivated(async () => {
   if (isFirstMount) return;
+  if (disposed) return;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
   if (autoRefresh.value) { setupAutoRefresh(true); await refresh(); }
 });
 onDeactivated(() => {
   if (timer.value) { clearInterval(timer.value); timer.value = null; }
+  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 onBeforeUnmount(() => {
+  disposed = true;
   refreshRequestSeq += 1;
   clearInterval(timer.value);
+  timer.value = null;
   if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
   for (const item of rawData.value) revokeProcessedItemUrls(item);
   revokeZipUrl();

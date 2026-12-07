@@ -36,6 +36,11 @@ const V = [
     ['style background', `<style>.a{background:url("${T}")}</style><div class="a"></div>`],
     ['style image-set', `<style>.a{background:image-set('${T}' 1x)}</style>`],
     ['style 誘餌 url(', `<style>.a{content:"url(";background:url(${T})}</style>`],
+    ['style escaped quote in url', `<style>.a{background:url("https://tracker.example/\\"x.png")}</style>`],
+    ['style parens in quoted url', `<style>.a{background:url("https://tracker.example/(1).png")}</style>`],
+    ['style comment inside url', `<style>.a{background:url(/*x*/${T})}</style>`],
+    ['style escaped quote in image-set', `<style>.a{background:image-set("https://tracker.example/a\\"b.png" 1x)}</style>`],
+    ['style unclosed string fail-closed', `<style>.a{background:url("https://tracker.example/unclosed.png)}</style>`],
     ['attr image-set', `<div style="background:image-set('${T}' 1x)">x</div>`],
     ['attr CSS 跳脫', `<div style="background:url(\\68 ttps://tracker.example/p.png)">x</div>`],
     ['attr CSS 函式名稱跳脫', `<div style="background:u\\72l(${T})">x</div>`],
@@ -109,6 +114,7 @@ describe('危險導航協議', () => {
     it.each([
         ['a javascript', '<a href="javascript:alert(1)">x</a>', 'a'],
         ['a data:text/html', '<a href="data:text/html,<script>alert(1)</script>">x</a>', 'a'],
+        ['a blob origin script', '<a href="blob:https://app.example/evil">x</a>', 'a'],
         ['area javascript', '<map><area href="javascript:alert(1)"></map>', 'area'],
         ['area data:text/html', '<map><area href="data:text/html,<script>alert(1)</script>"></map>', 'area'],
     ])('%s', (_name, html, selector) => {

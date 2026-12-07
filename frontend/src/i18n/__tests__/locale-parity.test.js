@@ -18,6 +18,7 @@
  * guarded automatically instead of being silently skipped.
  */
 import { describe, expect, it } from 'vitest'
+import { createI18n } from 'vue-i18n'
 import { I18N_MESSAGES } from '../messages'
 import { SUPPORTED_LOCALES } from '../locale-registry'
 
@@ -100,5 +101,28 @@ describe('locale message parity', () => {
     }
     walk(I18N_MESSAGES[locale])
     expect(offenders, `${locale} still contains Chinese copy`).toEqual([])
+  })
+
+  it.each(SUPPORTED_LOCALES)('compiles and resolves every %s key in vue-i18n without linked-message errors', (locale) => {
+    const instance = createI18n({
+      legacy: false,
+      locale,
+      fallbackLocale: SOURCE_LOCALE,
+      messages: I18N_MESSAGES,
+      missingWarn: false,
+      fallbackWarn: false,
+    })
+    const errors = []
+    for (const key of sourceLeaves) {
+      try {
+        const rendered = instance.global.t(key)
+        if (typeof rendered !== 'string' || rendered.length === 0) {
+          errors.push(`${key}: empty output`)
+        }
+      } catch (err) {
+        errors.push(`${key}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    expect(errors).toEqual([])
   })
 })

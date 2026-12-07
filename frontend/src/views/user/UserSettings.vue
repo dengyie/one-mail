@@ -37,6 +37,10 @@ const handleChangePassword = async () => {
         message.error(t('passwordRequired'))
         return
     }
+    if (newPassword.value.length < 6) {
+        message.error(t('passwordFailed'))
+        return
+    }
     if (newPassword.value !== confirmPassword.value) {
         message.error(t('passwordMismatch'))
         return
