@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pruneTerminalJobs } from "./job_pruning.ts";
+import { pruneAuxiliaryLogs, pruneTerminalJobs } from "./job_pruning.ts";
 
 function fakeDb({ changes = 0 } = {}) {
     const calls = [];
@@ -94,4 +94,21 @@ test("out-of-range arguments fall back to the documented defaults", async t => {
     const cutoff = db2.calls[0].params[0];
     assert.equal(cutoff, now - 30 * day);
     assert.equal(db2.calls[0].params[1], 5000, "batch limit is clamped, not trusted");
+});
+
+test("pruneAuxiliaryLogs skips shards and bounds deletes across audit/backup/lifecycle tables", async () => {
+    const shardDb = fakeDb({ changes: 5 });
+    assert.deepEqual(await pruneAuxiliaryLogs({ DB: shardDb, SHARD_MODE: "1" }), {
+        auditLogs: 0, backupRuns: 0, accountLifecycle: 0,
+    });
+    assert.equal(shardDb.calls.length, 0);
+
+    const db = fakeDb({ changes: 4 });
+    const res = await pruneAuxiliaryLogs({ DB: db }, 250);
+    assert.deepEqual(res, { auditLogs: 4, backupRuns: 4, accountLifecycle: 4 });
+    assert.equal(db.calls.length, 3);
+    assert.match(db.calls[0].sql, /FROM audit_logs/);
+    assert.match(db.calls[1].sql, /FROM backup_runs/);
+    assert.match(db.calls[1].sql, /status != 'running'/);
+    assert.match(db.calls[2].sql, /FROM mail_account_lifecycle/);
 });

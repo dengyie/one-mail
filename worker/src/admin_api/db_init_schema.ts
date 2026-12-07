@@ -169,15 +169,16 @@ CREATE TABLE IF NOT EXISTS emails (
     id TEXT PRIMARY KEY, source TEXT NOT NULL, account_id TEXT, from_addr TEXT NOT NULL,
     to_addr TEXT NOT NULL, subject TEXT, text_body TEXT, html_body TEXT,
     received_at INTEGER NOT NULL, internal_date INTEGER, headers_json TEXT,
-    is_read INTEGER DEFAULT 0, is_starred INTEGER DEFAULT 0, flags_json TEXT, attachments_json TEXT, raw_ref TEXT,
+    is_read INTEGER DEFAULT 0, is_starred INTEGER DEFAULT 0, has_attachments INTEGER DEFAULT 0, flags_json TEXT, attachments_json TEXT, raw_ref TEXT,
     imap_uid TEXT, updated_at INTEGER, recipient_addrs_json TEXT, delivered_to TEXT, alias_addr TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_source_order_cursor
     ON emails(source, COALESCE(internal_date, received_at) DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
     ON emails(to_addr COLLATE NOCASE, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_emails_read_received
+    ON emails(received_at DESC)
+    WHERE is_read = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS outbound_mail_jobs (

@@ -12,7 +12,8 @@ import { ensureOutboundSendSchema } from "../unified/outbound_schema.ts";
 import { DB_INIT_QUERIES } from "./db_init_schema.ts";
 
 const UNIFIED_USAGE_INDEXES = [
-    ['idx_emails_read_received', 'emails(is_read, received_at DESC)'],
+    ['idx_emails_read_received', 'emails(received_at DESC) WHERE is_read = 1'],
+    ['idx_emails_has_attachments_cursor', 'emails(COALESCE(internal_date, received_at) DESC, id DESC) WHERE has_attachments = 1'],
     ['idx_emails_starred_order_cursor', 'emails(COALESCE(internal_date, received_at) DESC, id DESC) WHERE is_starred = 1'],
     ['idx_emails_unpurged_body', "emails(COALESCE(internal_date, received_at)) WHERE (is_starred IS NULL OR is_starred = 0) AND (html_body IS NOT NULL OR text_body != '[Body purged for retention]')"],
     // to_addr 是地址语义，读路径用 COLLATE NOCASE 比较。没有这个索引，
@@ -169,7 +170,10 @@ async function ensurePop3Columns(db: D1Database): Promise<string[]> {
 }
 
 async function ensureUnifiedColumns(db: D1Database): Promise<string[]> {
-    const changes = await ensureTableColumns(db, 'emails', [['is_starred', 'INTEGER DEFAULT 0']]);
+    const changes = await ensureTableColumns(db, 'emails', [
+        ['is_starred', 'INTEGER DEFAULT 0'],
+        ['has_attachments', 'INTEGER DEFAULT 0'],
+    ]);
     await db.batch(UNIFIED_USAGE_INDEX_STATEMENTS.map(sql => db.prepare(sql)));
     return changes.map(name => `emails.${name}`);
 }

@@ -3,7 +3,7 @@ import { INSERT_EMAIL_SQL } from "../core/ingest.ts";
 import { loadShardMap } from "./shard_map.ts";
 import { fetchShardJson } from "./shard_client.ts";
 import { isShardMode } from "../core/d1_quota.ts";
-import { clearMetaOptionsCache } from "./extra_endpoints.ts";
+import { compressHtmlBody } from "./html_body_codec.ts";
 import { IngestValidationError, insertArchive } from "./archival_ingest.ts";
 import { lifecycleState } from "./account_lifecycle_schema.ts";
 import { materializeAttachmentKeys, parseAttachments, releaseAttachmentGc } from "./attachments.ts";
@@ -291,17 +291,22 @@ export async function insertEmails(c: Context<HonoCustomType>, emails: Record<st
         // Do not release provisional GC records when lifecycle protection skips
         // the batch: no email row references these objects. Retention must keep
         // the records long enough to reclaim the orphaned uploads.
-        if (inserted > 0) clearMetaOptionsCache(c.env.DB);
-    return { inserted, skipped };
+        return { inserted, skipped };
     }
 
     const nowMs = Date.now();
     emails = await Promise.all(emails.map(async (email) => {
         const id = nullableText(email.id) ?? crypto.randomUUID();
-        if (email.attachments_json == null) return { ...email, id };
+        const html_body = typeof email.html_body === "string"
+            ? await compressHtmlBody(email.html_body)
+            : email.html_body;
+        if (email.attachments_json == null) {
+            return html_body === email.html_body ? { ...email, id } : { ...email, id, html_body };
+        }
         return {
             ...email,
             id,
+            ...(html_body === email.html_body ? {} : { html_body }),
             attachments_json: await materializeAttachmentKeys(
                 email.attachments_json,
                 String(email.account_id),
@@ -357,7 +362,6 @@ export async function insertEmails(c: Context<HonoCustomType>, emails: Record<st
             rowsWithAttachments.map(email => nullableText(email.id)).filter((id): id is string => !!id));
     }
 
-    if (inserted > 0) clearMetaOptionsCache(c.env.DB);
     return { inserted, skipped };
 }
 

@@ -25,6 +25,7 @@ import { countEmails, getMetaOptions, statsEmails, verifCodes } from "./extra_en
 import { chunkValues, SHARD_ACCOUNT_BIND_CHUNK } from "./shard_merge.ts";
 import { downloadAttachment, uploadAttachment } from "./attachment_routes.ts";
 import { publicAttachmentJson } from "./attachments.ts";
+import { hydrateEmailRowHtml } from "./html_body_codec.ts";
 import { shardAliasBackfill } from "./alias_backfill.ts";
 import { ensureAccountLifecycleTable } from "./account_lifecycle_schema.ts";
 
@@ -209,9 +210,10 @@ shard.get("/shard/emails/:id", async (c) => {
     const row = await c.env.DB.prepare(`SELECT * FROM emails WHERE id = ?`)
         .bind(c.req.param("id")).first();
     if (!row) return c.json({ error: "not found" }, 404);
+    const hydrated = await hydrateEmailRowHtml(row as Record<string, unknown>);
     return c.json(withUnifiedAliasFields({
-        ...(row as Record<string, unknown>),
-        attachments_json: publicAttachmentJson((row as Record<string, unknown>).attachments_json),
+        ...hydrated,
+        attachments_json: publicAttachmentJson(hydrated.attachments_json),
     }));
 });
 

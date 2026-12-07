@@ -21,6 +21,7 @@ TMP_FILES=(
     ../.d1-sendbox-schema.json ../.d1-sendbox-source.sql
     ../.d1-user-mail-accounts-schema.json ../.d1-outbound-columns.sql
     ../.d1-address-schema.json ../.d1-triggers.json ../.d1-hygiene.json ../.d1-eff-indexes.json
+    ../.d1-hardening.json
 )
 trap 'rm -f "${TMP_FILES[@]}"' EXIT
 
@@ -111,8 +112,7 @@ fi
 pnpm exec wrangler d1 execute DB --remote --command "PRAGMA table_info(address)" --json > ../.d1-address-schema.json
 if [ "$(has_columns ../.d1-emails-schema.json)" = "true" ] && [ "$(has_columns ../.d1-address-schema.json)" = "true" ]; then
     pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-11-16-email-to-addr-nocase-index.sql
-    pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-11-01-emails-source-received-index.sql
-    echo "Remote D1 recipient and source indexes are current"
+    echo "Remote D1 recipient NOCASE index is current"
 else
     echo "Remote D1 emails/address tables not initialized yet; skipping index migrations"
 fi
@@ -232,5 +232,38 @@ PY
     fi
 else
     echo "Remote D1 tables not initialized yet; skipping efficiency indexes migration"
+fi
+
+# 11. D1 hardening (drop redundant email/backup indexes & 2026-11-17 backup tables,
+#     rebuild partial idx_emails_read_received, add partial idx_emails_has_attachments_cursor)
+if [ "$(has_columns ../.d1-emails-schema.json)" = "true" ]; then
+    pnpm exec wrangler d1 execute DB --remote --command "SELECT type, name, sql FROM sqlite_master WHERE (type = 'index' AND name IN ('idx_emails_is_starred', 'idx_emails_received', 'idx_emails_source_received', 'idx_emails_read_received', 'idx_emails_has_attachments_cursor', 'idx_backup_runs_status')) OR (type = 'table' AND name IN ('_to_addr_case_backup_20261117', '_address_case_backup_20261117', '_address_sender_case_backup_20261117'))" --json > ../.d1-hardening.json
+    need_hardening=$(python3 - ../.d1-hardening.json <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "../db")
+from wrangler_json import load_first_json_document
+payload = load_first_json_document(Path(sys.argv[1]).read_text(encoding="utf-8"))
+rows = (payload[0].get("results") if payload and isinstance(payload, list) else []) or []
+indexes = {r.get("name"): (r.get("sql") or "") for r in rows if isinstance(r, dict) and r.get("type") == "index"}
+tables = {r.get("name") for r in rows if isinstance(r, dict) and r.get("type") == "table"}
+drop_indexes = {"idx_emails_is_starred", "idx_emails_received", "idx_emails_source_received", "idx_backup_runs_status"}
+read_sql = indexes.get("idx_emails_read_received", "").upper()
+needs = (
+    bool(set(indexes) & drop_indexes)
+    or bool(tables)
+    or "idx_emails_has_attachments_cursor" not in indexes
+    or "idx_emails_read_received" not in indexes
+    or "WHERE" not in read_sql
+)
+print("true" if needs else "false")
+PY
+)
+    if [ "$need_hardening" = "true" ]; then
+        pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-12-08-d1-hardening.sql
+        echo "Remote D1 hardening migration applied"
+    else
+        echo "Remote D1 hardening already current; skipping"
+    fi
 fi
 echo "All remote D1 migrations applied cleanly"

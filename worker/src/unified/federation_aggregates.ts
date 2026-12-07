@@ -19,6 +19,14 @@ import {
     type MailboxOption,
 } from "./extra_endpoints.ts";
 import {
+    metaAuthScopeKey,
+    readMetaCache,
+    readShortStatsCache,
+    sortedQueryKey,
+    writeMetaCache,
+    writeShortStatsCache,
+} from "./meta_cache.ts";
+import {
     listOwnedAccountIds,
     localScopedWhere,
     remoteAccountIds,
@@ -112,8 +120,13 @@ export const federatedCount = async (
     c: Context<HonoCustomType>,
     map: ShardMap,
 ): Promise<Response> => {
-    const limits = requestLimits(c, SHARD_LIST_MAX_BYTES);
     const rest = c.req.query();
+    const mapSig = `${map.shards.map((s) => s.id).join(",")}:${Object.keys(map.accounts).length}`;
+    const cacheKey = `fed-count:${metaAuthScopeKey(c)}|${mapSig}|${sortedQueryKey(rest)}`;
+    const cached = readShortStatsCache<{ count: number }>(c.env.DB, cacheKey);
+    if (cached) return c.json(cached);
+
+    const limits = requestLimits(c, SHARD_LIST_MAX_BYTES);
     const scoped = await localScopedWhere(c, map, rest);
     const localCount = await c.env.DB.prepare(`SELECT count(*) as count FROM emails WHERE ${scoped.where}`)
         .bind(...scoped.params).first("count");
@@ -122,15 +135,22 @@ export const federatedCount = async (
         Number(localCount || 0),
         ...results.map((result) => result.data.count ?? 0),
     ]) ?? 0;
-    return c.json(withDegraded({ count }, degraded));
+    const body = withDegraded({ count }, degraded);
+    if (degraded.length === 0) writeShortStatsCache(c.env.DB, cacheKey, body);
+    return c.json(body);
 };
 
 export const federatedStats = async (
     c: Context<HonoCustomType>,
     map: ShardMap,
 ): Promise<Response> => {
-    const limits = requestLimits(c, SHARD_LIST_MAX_BYTES);
     const rest = c.req.query();
+    const mapSig = `${map.shards.map((s) => s.id).join(",")}:${Object.keys(map.accounts).length}`;
+    const cacheKey = `fed-stats:${metaAuthScopeKey(c)}|${mapSig}|${sortedQueryKey(rest)}`;
+    const cached = readShortStatsCache<{ count: number; unread: number }>(c.env.DB, cacheKey);
+    if (cached) return c.json(cached);
+
+    const limits = requestLimits(c, SHARD_LIST_MAX_BYTES);
     const scoped = await localScopedWhere(c, map, rest);
     const local = await c.env.DB.prepare(
         `SELECT count(*) as count,
@@ -144,7 +164,9 @@ export const federatedStats = async (
         count += Number(result.data.count || 0);
         unread += Number(result.data.unread || 0);
     }
-    return c.json(withDegraded({ count, unread }, degraded));
+    const body = withDegraded({ count, unread }, degraded);
+    if (degraded.length === 0) writeShortStatsCache(c.env.DB, cacheKey, body);
+    return c.json(body);
 };
 
 export const federatedVerifCodes = async (
@@ -188,10 +210,11 @@ export const federatedVerifCodes = async (
                      THEN substr(text_body, 1, 3000)
                      ELSE '' END AS text_body,
                 CASE WHEN (text_body IS NULL OR trim(text_body) = '')
+                      AND (html_body IS NULL OR substr(html_body, 1, 4) != 'gz1:')
                      THEN substr(html_body, 1, 3000)
                      ELSE '' END AS html_body,
                 from_addr, to_addr, received_at, source FROM emails
-         WHERE ${scoped.where}${nonAdminDomainClause}${addrClause} AND received_at >= ? ORDER BY received_at DESC LIMIT 50`,
+         WHERE ${scoped.where}${nonAdminDomainClause}${addrClause} AND COALESCE(internal_date, received_at) >= ? ORDER BY COALESCE(internal_date, received_at) DESC, id DESC LIMIT 50`,
     ).bind(...scoped.params, ...nonAdminDomainParams, ...addrParams, since).all();
 
     const localOut = mapVerifCodeRows(localRows as Record<string, unknown>[], stripHtmlToText);
@@ -217,6 +240,11 @@ export const federatedMeta = async (
     c: Context<HonoCustomType>,
     map: ShardMap,
 ): Promise<Response> => {
+    const mapSig = `${map.shards.map((s) => s.id).join(",")}:${Object.keys(map.accounts).length}`;
+    const cacheKey = `fed:${metaAuthScopeKey(c)}|${mapSig}`;
+    const hit = await readMetaCache(c.env.DB, c.env.KV, cacheKey);
+    if (hit) return c.json(hit);
+
     const limits = requestLimits(c, SHARD_LIST_MAX_BYTES);
     const scoped = await localScopedWhere(c, map, {});
     const [sourceRes, mailboxRes, toAddrRes, aliasRes] = await Promise.all([
@@ -233,7 +261,7 @@ export const federatedMeta = async (
              FROM emails
              WHERE ${scoped.where} AND account_id IS NOT NULL AND account_id != ''
                AND alias_addr IS NOT NULL AND alias_addr != ''
-             GROUP BY account_id, lower(alias_addr)
+             GROUP BY account_id, alias_addr COLLATE NOCASE
              ORDER BY total DESC, addr LIMIT 500`,
         ).bind(...scoped.params).all<{ account_id: string; addr: string; total: number | string }>(),
     ]);
@@ -248,7 +276,7 @@ export const federatedMeta = async (
         ...results.map((result) => result.data.mailboxes || []),
     ]);
     await applyConfiguredAliases(c, mailboxes);
-    return c.json(withDegraded({
+    const payload = withDegraded({
         sources: mergeStringSets([
             (sourceRes.results || []).map((row) => row.source),
             ...results.map((result) => result.data.sources),
@@ -260,7 +288,11 @@ export const federatedMeta = async (
             ...results.map((result) => result.data.to_addrs),
         ], 200),
         aliases: collectMailboxAliases(mailboxes),
-    }, degraded));
+    }, degraded);
+    if (degraded.length === 0) {
+        await writeMetaCache(c.env.DB, c.env.KV, cacheKey, payload);
+    }
+    return c.json(payload);
 };
 
 export const federatedFolders = async (

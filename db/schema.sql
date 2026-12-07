@@ -214,14 +214,17 @@ CREATE TABLE IF NOT EXISTS emails (
     delivered_to TEXT,
     alias_addr TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
     ON emails(to_addr COLLATE NOCASE, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
     ON emails(alias_addr COLLATE NOCASE, received_at DESC)
     WHERE alias_addr IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(is_read, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_emails_read_received
+    ON emails(received_at DESC)
+    WHERE is_read = 1;
+CREATE INDEX IF NOT EXISTS idx_emails_has_attachments_cursor
+    ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
+    WHERE has_attachments = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_source_key_uq ON emails(source_key) WHERE source_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_provider_message_uq
@@ -473,7 +476,6 @@ CREATE TABLE IF NOT EXISTS backup_runs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_backup_runs_started_at ON backup_runs (started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_backup_runs_status ON backup_runs (status, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_backup_runs_status_finished ON backup_runs (status, finished_at DESC);
 
 -- External-account outbound send queue (mirrors

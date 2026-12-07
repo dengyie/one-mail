@@ -1,31 +1,19 @@
 import { Context } from "hono";
-import { isShardMode, unwrapD1 } from "../core/d1_quota.ts";
+import { isShardMode } from "../core/d1_quota.ts";
 import { resolveScopedEmailFilter } from "./auth_scope.ts";
+import {
+    clearMetaOptionsCache,
+    metaAuthScopeKey,
+    readMetaCache,
+    readShortStatsCache,
+    sortedQueryKey,
+    writeMetaCache,
+    writeShortStatsCache,
+} from "./meta_cache.ts";
 import { buildVerifAddrClause, escapeSqlLike, mapVerifCodeRows, stripHtmlToText } from "./verifcode.ts";
 import { boundedEmailFilter } from "./unified_sql.ts";
 
-export { stripHtmlToText };
-
-const META_OPTIONS_TTL_MS = 60_000;
-const META_CACHE_MAX_ENTRIES = 32;
-const metaOptionsCache = new WeakMap<object, Map<string, { expiresAt: number; payload: unknown }>>();
-
-export const clearMetaOptionsCache = (db?: D1Database): void => {
-    if (!db) return;
-    metaOptionsCache.delete(unwrapD1(db));
-};
-
-const metaAuthScopeKey = (c: Context<HonoCustomType>): string => {
-    const userAuth = c.get("unifiedUserAuth");
-    if (userAuth) {
-        return userAuth.isAdmin ? "admin" : `user:${userAuth.userPayload?.user_id ?? ""}`;
-    }
-    const addrAuth = c.get("addressAuth");
-    if (addrAuth) return `addr:${addrAuth.address.toLowerCase()}`;
-    const apiKey = c.get("apiKey");
-    if (apiKey) return `key:${apiKey.id ?? apiKey.role}:${apiKey.allowed_sources ?? ""}:${apiKey.allowed_accounts ?? ""}`;
-    return "anon";
-};
+export { clearMetaOptionsCache, stripHtmlToText };
 
 /** 校验参数为十进制整数，失败抛 400 响应。 */
 const intOr400 = (c: Context<HonoCustomType>, v: string | undefined, fallback: number): number => {
@@ -39,23 +27,37 @@ const intOr400 = (c: Context<HonoCustomType>, v: string | undefined, fallback: n
 };
 
 export const countEmails = async (c: Context<HonoCustomType>) => {
-    const { where, params } = boundedEmailFilter(await resolveScopedEmailFilter(c, c.req.query()));
+    const q = c.req.query();
+    const cacheKey = `count:${metaAuthScopeKey(c)}|${sortedQueryKey(q)}`;
+    const cached = readShortStatsCache<{ count: unknown }>(c.env.DB, cacheKey);
+    if (cached) return c.json(cached);
+
+    const { where, params } = boundedEmailFilter(await resolveScopedEmailFilter(c, q));
     const count = await c.env.DB.prepare(`SELECT count(*) as count FROM emails WHERE ${where}`)
         .bind(...params).first("count");
-    return c.json({ count });
+    const payload = { count };
+    writeShortStatsCache(c.env.DB, cacheKey, payload);
+    return c.json(payload);
 };
 
 export const statsEmails = async (c: Context<HonoCustomType>) => {
-    const { where, params } = boundedEmailFilter(await resolveScopedEmailFilter(c, c.req.query()));
+    const q = c.req.query();
+    const cacheKey = `stats:${metaAuthScopeKey(c)}|${sortedQueryKey(q)}`;
+    const cached = readShortStatsCache<{ count: number; unread: number }>(c.env.DB, cacheKey);
+    if (cached) return c.json(cached);
+
+    const { where, params } = boundedEmailFilter(await resolveScopedEmailFilter(c, q));
     const row = await c.env.DB.prepare(
         `SELECT count(*) as count,
                 COALESCE(SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END), 0) as unread
          FROM emails WHERE ${where}`
     ).bind(...params).first() as { count?: number | string; unread?: number | string } | null;
-    return c.json({
+    const payload = {
         count: Number(row?.count || 0),
         unread: Number(row?.unread || 0),
-    });
+    };
+    writeShortStatsCache(c.env.DB, cacheKey, payload);
+    return c.json(payload);
 };
 
 /**
@@ -107,10 +109,11 @@ export const verifCodes = async (c: Context<HonoCustomType>) => {
                      THEN substr(text_body, 1, 3000)
                      ELSE '' END AS text_body,
                 CASE WHEN (text_body IS NULL OR trim(text_body) = '')
+                      AND (html_body IS NULL OR substr(html_body, 1, 4) != 'gz1:')
                      THEN substr(html_body, 1, 3000)
                      ELSE '' END AS html_body,
                 from_addr, to_addr, received_at, source FROM emails
-         WHERE ${where}${nonAdminDomainClause}${addrClause} AND received_at >= ? ORDER BY received_at DESC LIMIT 50`
+         WHERE ${where}${nonAdminDomainClause}${addrClause} AND COALESCE(internal_date, received_at) >= ? ORDER BY COALESCE(internal_date, received_at) DESC, id DESC LIMIT 50`
     ).bind(...params, ...nonAdminDomainParams, ...addrParams, since).all();
 
     const out = mapVerifCodeRows(results as Record<string, unknown>[], stripHtmlToText);
@@ -317,13 +320,10 @@ export const getMetaOptions = async (
     c: Context<HonoCustomType>,
     query: Record<string, string | undefined> = {},
 ) => {
-    const cacheDb = unwrapD1(c.env.DB);
-    const cacheKey = `${metaAuthScopeKey(c)}|${Object.keys(query).sort().map((k) => `${k}=${query[k] ?? ""}`).join("&")}`;
-    const now = Date.now();
-    const bucket = metaOptionsCache.get(cacheDb);
-    const hit = bucket?.get(cacheKey);
-    if (hit && hit.expiresAt > now) {
-        return c.json(hit.payload);
+    const cacheKey = `local:${metaAuthScopeKey(c)}|${sortedQueryKey(query)}`;
+    const hit = await readMetaCache(c.env.DB, c.env.KV, cacheKey);
+    if (hit) {
+        return c.json(hit);
     }
 
     const { where, params } = boundedEmailFilter(await resolveScopedEmailFilter(c, query));
@@ -351,12 +351,6 @@ export const getMetaOptions = async (
         // derived from the same scoped row set as `mailboxes`.
         aliases: collectMailboxAliases(mailboxes),
     };
-    const nextBucket = bucket ?? new Map<string, { expiresAt: number; payload: unknown }>();
-    if (!bucket) metaOptionsCache.set(cacheDb, nextBucket);
-    if (nextBucket.size >= META_CACHE_MAX_ENTRIES) {
-        const oldestKey = nextBucket.keys().next().value;
-        if (oldestKey !== undefined) nextBucket.delete(oldestKey);
-    }
-    nextBucket.set(cacheKey, { expiresAt: now + META_OPTIONS_TTL_MS, payload });
+    await writeMetaCache(c.env.DB, c.env.KV, cacheKey, payload);
     return c.json(payload);
 };

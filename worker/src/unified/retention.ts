@@ -88,7 +88,7 @@ async function findReferencedAttachmentKeys(
                           AND json_type(emails.attachments_json) = 'array'
                      THEN emails.attachments_json ELSE '[]' END
              )
-             WHERE (emails.has_attachments = 1 OR emails.has_attachments IS NULL)
+             WHERE emails.has_attachments = 1
                AND emails.attachments_json IS NOT NULL
                AND emails.attachments_json != '[]'
                AND json_extract(json_each.value, '$.storage_key') IN (${emailPlaceholders})`,
@@ -193,7 +193,7 @@ export async function purgeOldEmailBodies(
                  headers_json = NULL
              WHERE COALESCE(internal_date, received_at) < ?
                AND (is_starred IS NULL OR is_starred = 0)
-               AND (html_body IS NOT NULL OR text_body != '[Body purged for retention]')
+               AND (html_body IS NOT NULL OR COALESCE(text_body, '') != '[Body purged for retention]' OR headers_json IS NOT NULL)
              LIMIT ?`
         ).bind(cutoff, safeBatchLimit).run();
         changes = resultChanges({ meta } as D1Result<unknown>);
@@ -206,50 +206,19 @@ export async function purgeOldEmailBodies(
     };
 }
 
-const HEADERS_BACKFILL_DONE_KEY = "one-mail:retention:headers-backfill-done";
 const isMissingRawMailsTable = (error: unknown): boolean =>
     /no such table:\s*(?:[A-Za-z0-9_]+\.)?raw_mails\b/i.test(String(error));
 
-export async function purgeLegacyEmailHeaders(
-    env: Bindings,
-    batchLimit: number = DEFAULT_BATCH_LIMIT,
-    maxBatches: number = DEFAULT_MAX_BATCHES,
-): Promise<{ purged: number; limited: boolean; skipped?: boolean }> {
-    if (env.KV && await env.KV.get(HEADERS_BACKFILL_DONE_KEY) === "1") {
-        return { purged: 0, limited: false, skipped: true };
-    }
-    const safeBatchLimit = positiveInteger(batchLimit, DEFAULT_BATCH_LIMIT);
-    const safeMaxBatches = positiveInteger(maxBatches, DEFAULT_MAX_BATCHES);
-    let totalPurged = 0;
-    let changes = 0;
-    let batches = 0;
-    do {
-        if (batches >= safeMaxBatches) break;
-        const { meta } = await env.DB.prepare(
-            `UPDATE emails
-             SET headers_json = NULL
-             WHERE html_body IS NULL
-               AND text_body = '[Body purged for retention]'
-               AND headers_json IS NOT NULL
-               AND headers_json != '{}'
-             LIMIT ?`,
-        ).bind(safeBatchLimit).run();
-        changes = resultChanges({ meta } as D1Result<unknown>);
-        totalPurged += changes;
-        batches += 1;
-    } while (changes >= safeBatchLimit);
-    if (changes < safeBatchLimit && env.KV) {
-        await env.KV.put(HEADERS_BACKFILL_DONE_KEY, "1");
-    }
-    return {
-        purged: totalPurged,
-        limited: batches >= safeMaxBatches && changes >= safeBatchLimit,
-    };
-}
+export {
+    cleanupOldPurgedEmails,
+    cleanupSpamTrashEmails,
+    compressLegacyHtmlBodies,
+    purgeLegacyEmailHeaders,
+} from "./retention_backfill.ts";
 
 export async function cleanupMirroredRawMails(
     env: Bindings,
-    days: number = 60,
+    days: number = 7,
     batchLimit: number = DEFAULT_BATCH_LIMIT,
     maxBatches: number = DEFAULT_MAX_BATCHES,
 ): Promise<{ deleted: number; limited: boolean }> {

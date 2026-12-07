@@ -208,3 +208,30 @@ test("viewD1Quota reports best-effort KV aggregation explicitly", async () => {
     assert.equal(view.rows_read_limit, 5_000_000);
     assert.equal(view.aggregation_mode, "best_effort_kv");
 });
+
+test("wrapD1 tracks meta.size_after into viewD1Quota and persisted KV snapshots", async () => {
+    const t0 = Date.UTC(2026, 9, 4, 9, 0, 0);
+    resetD1QuotaStateForTests(makeClock(t0));
+    const kv = makeKv();
+    const { wrapD1, flushD1Quota } = await import("./d1_quota.ts");
+    const db = wrapD1({
+        prepare() {
+            return {
+                bind() { return this; },
+                async all() {
+                    return { results: [{ cnt: 1 }], meta: { rows_read: 5, rows_written: 0, size_after: 157_286_400 } };
+                },
+            };
+        },
+        async batch() { return []; },
+    }, { KV: kv });
+    await db.prepare("SELECT 1").first("cnt");
+    const immediate = await viewD1Quota({ KV: kv });
+    assert.equal(immediate.db_size_bytes, 157_286_400);
+    assert.equal(immediate.db_size_limit, 524_288_000);
+    assert.equal(immediate.db_size_pct, 30);
+    await flushD1Quota({ KV: kv });
+    resetD1QuotaStateForTests(makeClock(t0 + 60_000));
+    const reloaded = await viewD1Quota({ KV: kv });
+    assert.equal(reloaded.db_size_bytes, 157_286_400);
+});

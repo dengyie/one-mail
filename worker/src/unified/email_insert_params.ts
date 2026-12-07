@@ -164,7 +164,7 @@ export function toEmailInsertParams(e: Record<string, unknown>, id: string, nowM
         e.html_body ?? "",
         timestamps.receivedAt ?? nowMs,
         timestamps.internalDate,
-        jsonText(e.headers_json, {}),
+        null,
         e.is_read ?? 0,
         jsonText(e.flags_json, []),
         jsonText(e.attachments_json, []),

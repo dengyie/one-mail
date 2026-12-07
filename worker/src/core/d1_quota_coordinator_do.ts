@@ -22,7 +22,7 @@ const SNAPSHOT_TTL_SECONDS = 3 * 24 * 60 * 60;
 // Hourly read-budget ledger for the fail-closed gate (see d1_quota.ts). The DO
 // serializes reservations across isolates so the aggregate stays inside the
 // per-hour allowance; keep in sync with d1_quota_limits.ts.
-import { D1_ROWS_READ_HOURLY_LIMIT, isHourKey, utcHourKeyOf } from "./d1_quota_limits.ts";
+import { D1_ROWS_READ_HOURLY_LIMIT, isHourKey, isSafeSizeBytes, utcHourKeyOf } from "./d1_quota_limits.ts";
 const HOURLY_LIMIT = D1_ROWS_READ_HOURLY_LIMIT;
 
 type CoordinatorState = {
@@ -34,6 +34,7 @@ type CoordinatorState = {
     flushed_at: number;
     flush_count: number;
     last_kv_snapshot_at: number;
+    db_size_bytes?: number;
 };
 
 type DeltaRequest = {
@@ -45,6 +46,7 @@ type DeltaRequest = {
     rows_read?: number;
     rows_written?: number;
     now?: number;
+    db_size_bytes?: number;
 };
 type CoordinatorClock = { now(): number };
 
@@ -88,6 +90,7 @@ const publicSnapshot = (state: CoordinatorState): Omit<CoordinatorState, "last_k
     rows_written: state.rows_written,
     flushed_at: state.flushed_at,
     flush_count: state.flush_count,
+    ...(isSafeSizeBytes(state.db_size_bytes) ? { db_size_bytes: state.db_size_bytes } : {}),
 });
 
 class CounterOverflowError extends Error {
@@ -97,7 +100,8 @@ class CounterOverflowError extends Error {
 const checkedState = (stored: CoordinatorState | undefined, shardId: string, date: string): CoordinatorState => {
     if (!stored) return emptyState(shardId, date);
     if (stored.v !== 1 || stored.shard_id !== shardId || stored.utc_date !== date
-        || ![stored.rows_read, stored.rows_written, stored.flushed_at, stored.flush_count, stored.last_kv_snapshot_at].every(isSafeCounter)) {
+        || ![stored.rows_read, stored.rows_written, stored.flushed_at, stored.flush_count, stored.last_kv_snapshot_at].every(isSafeCounter)
+        || (stored.db_size_bytes !== undefined && !isSafeSizeBytes(stored.db_size_bytes))) {
         throw new Error("invalid persisted quota state or shard identity");
     }
     return stored;
@@ -234,6 +238,7 @@ export class D1QuotaCoordinatorDurableObject implements DurableObject {
         if (!body || body.action !== "delta" || !validUtcDate(body.utc_date)
             || !validId(body.delta_id) || typeof body.shard_id !== "string" || !body.shard_id
             || !isSafeCounter(body.rows_read) || !isSafeCounter(body.rows_written)
+            || (body.db_size_bytes !== undefined && !isSafeSizeBytes(body.db_size_bytes))
             || (!isSafeCounter(body.now) || body.now <= 0 || body.now > 8_640_000_000_000_000)) {
             return Response.json({ ok: false, error: "invalid quota delta" }, { status: 400 });
         }
@@ -265,6 +270,9 @@ export class D1QuotaCoordinatorDurableObject implements DurableObject {
                     ...current,
                     rows_read: current.rows_read + body.rows_read!,
                     rows_written: current.rows_written + body.rows_written!,
+                    ...(isSafeSizeBytes(body.db_size_bytes) && body.db_size_bytes > 0
+                        ? { db_size_bytes: body.db_size_bytes }
+                        : {}),
                 };
                 if (!isSafeCounter(next.rows_read) || !isSafeCounter(next.rows_written)
                     || !isSafeCounter(next.flush_count + 1)) throw new CounterOverflowError();

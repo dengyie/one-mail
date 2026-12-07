@@ -13,40 +13,18 @@
  */
 
 import {
-    checkedSum,
-    coordinatorFor,
-    isSafeCounter,
-    quotaIssues,
-    QuotaTelemetryError,
-    resolveShardId,
-    D1_ROWS_READ_HOURLY_LIMIT,
-    D1_ROWS_READ_LIMIT,
-    D1_ROWS_WRITTEN_LIMIT,
-    utcHourKeyOf,
-    type D1QuotaSnapshot,
-    type D1QuotaView,
-    type QuotaClock,
-    type QuotaDelta,
+    checkedSum, coordinatorFor, isSafeCounter, isSafeSizeBytes, quotaIssues, QuotaTelemetryError, resolveShardId,
+    D1_ROWS_READ_HOURLY_LIMIT, D1_ROWS_READ_LIMIT, D1_ROWS_WRITTEN_LIMIT, D1_STORAGE_LIMIT_BYTES, utcHourKeyOf,
+    type D1QuotaSnapshot, type D1QuotaView, type QuotaClock, type QuotaDelta,
 } from "./d1_quota_limits.ts";
 import {
-    beginHourlyReadScope,
-    endHourlyReadScope,
-    peekHourlyGateState,
-    recordHourlyUsage,
-    resetHourlyGateForTests,
-    runWithHourlyReadGate,
-    setHourlyGateClock,
+    beginHourlyReadScope, endHourlyReadScope, peekHourlyGateState, recordHourlyUsage,
+    resetHourlyGateForTests, runWithHourlyReadGate, setHourlyGateClock,
 } from "./d1_quota_hourly_gate.ts";
 
 export {
-    D1_ROWS_READ_LIMIT,
-    D1_ROWS_WRITTEN_LIMIT,
-    resolveShardId,
-    QuotaTelemetryError,
-    type D1QuotaSnapshot,
-    type D1QuotaView,
-    type QuotaClock,
-    type QuotaDelta,
+    D1_ROWS_READ_LIMIT, D1_ROWS_WRITTEN_LIMIT, resolveShardId, QuotaTelemetryError,
+    type D1QuotaSnapshot, type D1QuotaView, type QuotaClock, type QuotaDelta,
 };
 export { D1HourlyReadBudgetError } from "./d1_quota_hourly_gate.ts";
 export const D1_QUOTA_FLUSH_INTERVAL_MS = 300_000;
@@ -63,6 +41,7 @@ let lastSuccessfulWriteAt: number | null = null;
 let flushInFlight: Promise<D1QuotaSnapshot> | null = null;
 const coordinatorDeltaByDate = new Map<string, { id: string; delta: QuotaDelta }>();
 let lastKnownCoordinatorHour: { hour_key: string; used: number } | null = null;
+let lastObservedDbSizeBytes: number | null = null;
 let clock: QuotaClock = defaultClock;
 const accountingIssues = quotaIssues;
 const missingSnapshots = new Set<string>();
@@ -86,8 +65,13 @@ export const metaDelta = (
     rows_written: metaCounter(meta?.rows_written),
 });
 
-const resultDelta = (result: { meta?: { rows_read?: number; rows_written?: number } } | null | undefined): QuotaDelta =>
-    metaDelta(result?.meta);
+const resultDelta = (
+    result: { meta?: { rows_read?: number; rows_written?: number; size_after?: number } } | null | undefined,
+): QuotaDelta => {
+    const sizeAfter = result?.meta?.size_after;
+    if (isSafeSizeBytes(sizeAfter) && sizeAfter > 0) lastObservedDbSizeBytes = sizeAfter;
+    return metaDelta(result?.meta);
+};
 
 export const addQuotaDelta = (target: QuotaDelta, extra: QuotaDelta): QuotaDelta => {
     const reads = checkedSum(target.rows_read, extra.rows_read);
@@ -112,6 +96,7 @@ export const resetD1QuotaStateForTests = (nextClock: QuotaClock = defaultClock):
     flushInFlight = null;
     coordinatorDeltaByDate.clear();
     lastKnownCoordinatorHour = null;
+    lastObservedDbSizeBytes = null;
     accountingIssues.clear();
     missingSnapshots.clear();
     setHourlyGateClock(nextClock);
@@ -161,7 +146,8 @@ const parseSnapshot = (raw: string | null, shardId: string, utcDate: string): D1
         const parsed = JSON.parse(raw) as Partial<D1QuotaSnapshot> | null;
         if (!parsed || parsed.v !== 1 || parsed.shard_id !== shardId || parsed.utc_date !== utcDate
             || !isSafeCounter(parsed.rows_read) || !isSafeCounter(parsed.rows_written)
-            || !isSafeCounter(parsed.flushed_at) || !isSafeCounter(parsed.flush_count)) {
+            || !isSafeCounter(parsed.flushed_at) || !isSafeCounter(parsed.flush_count)
+            || (parsed.db_size_bytes !== undefined && !isSafeSizeBytes(parsed.db_size_bytes))) {
             throw new TypeError("Invalid D1 quota snapshot schema or shard/date identity");
         }
         missingSnapshots.delete(utcDate);
@@ -355,6 +341,7 @@ const rememberSnapshot = (stored: D1QuotaSnapshot): D1QuotaSnapshot => {
         rows_written: Math.max(stored.rows_written, known.rows_written),
         flushed_at: Math.max(stored.flushed_at, known.flushed_at),
         flush_count: Math.max(stored.flush_count, known.flush_count),
+        ...(isSafeSizeBytes(stored.db_size_bytes) ? { db_size_bytes: stored.db_size_bytes } : isSafeSizeBytes(known.db_size_bytes) ? { db_size_bytes: known.db_size_bytes } : {}),
     } : stored;
     lastKnownSnapshots.set(stored.utc_date, snapshot);
     return snapshot;
@@ -399,6 +386,7 @@ const coordinatorSnapshot = async (
                 rows_read: delta.rows_read,
                 rows_written: delta.rows_written,
                 now: clock.now(),
+                ...(lastObservedDbSizeBytes !== null ? { db_size_bytes: lastObservedDbSizeBytes } : {}),
             }),
         });
     } catch (cause) {
@@ -510,6 +498,7 @@ const commitFlush = async (env: Bindings): Promise<D1QuotaSnapshot> => {
         return todaySnapshot ? rememberSnapshot(todaySnapshot) : current;
     }
 
+    const observedDbSize = lastObservedDbSizeBytes ?? current.db_size_bytes;
     const next: D1QuotaSnapshot = {
         v: 1,
         shard_id: shardId,
@@ -518,6 +507,7 @@ const commitFlush = async (env: Bindings): Promise<D1QuotaSnapshot> => {
         rows_written: checkedSum(current.rows_written, delta.rows_written),
         flushed_at: now,
         flush_count: checkedSum(current.flush_count, 1),
+        ...(isSafeSizeBytes(observedDbSize) ? { db_size_bytes: observedDbSize } : {}),
     };
     const key = d1QuotaKvKey(utcDate);
     try {
@@ -560,6 +550,7 @@ export const viewD1Quota = async (env: Bindings): Promise<D1QuotaView> => {
     const coordinatedHourUsed = lastKnownCoordinatorHour?.hour_key === hourBucket.hourKey
         ? Math.max(hourBucket.used, lastKnownCoordinatorHour.used)
         : hourBucket.used;
+    const db_size_bytes = lastObservedDbSizeBytes ?? (isSafeSizeBytes(stored.db_size_bytes) ? stored.db_size_bytes : null);
     return {
         shard_id: shardId,
         utc_date: utcDate,
@@ -569,6 +560,9 @@ export const viewD1Quota = async (env: Bindings): Promise<D1QuotaView> => {
         rows_written_limit: D1_ROWS_WRITTEN_LIMIT,
         rows_read_pct: percentOf(rows_read, D1_ROWS_READ_LIMIT),
         rows_written_pct: percentOf(rows_written, D1_ROWS_WRITTEN_LIMIT),
+        db_size_bytes,
+        db_size_limit: D1_STORAGE_LIMIT_BYTES,
+        db_size_pct: db_size_bytes === null ? null : percentOf(db_size_bytes, D1_STORAGE_LIMIT_BYTES),
         hour_key: hourBucket.hourKey,
         rows_read_hour: coordinatedHourUsed,
         rows_read_hour_limit: D1_ROWS_READ_HOURLY_LIMIT,

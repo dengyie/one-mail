@@ -10,6 +10,11 @@ export async function compressText(text: string): Promise<ArrayBuffer> {
     return new Response(stream).arrayBuffer();
 }
 
+export const isMailGzipEnabled = (value: string | boolean | undefined | null): boolean => {
+    if (value === undefined || value === null || value === "") return true;
+    return value !== false && String(value).trim().toLowerCase() !== "false" && String(value).trim() !== "0";
+};
+
 export async function decompressBlob(buffer: ArrayBuffer): Promise<string> {
     const stream = new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'));
     return new Response(stream).text();

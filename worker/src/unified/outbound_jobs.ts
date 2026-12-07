@@ -69,6 +69,13 @@ export const claimOutboundJobs = async (c: Context<HonoCustomType>) => {
     const now = Date.now();
     const leaseUntil = now + LEASE_MS;
 
+    const activeProbe = await c.env.DB.prepare(
+        `SELECT 1 AS active FROM outbound_mail_jobs WHERE status IN ('pending', 'processing') LIMIT 1`,
+    ).all<{ active: number }>();
+    if (!activeProbe.results?.length) {
+        return c.json({ jobs: [], lease_until: leaseUntil });
+    }
+
     // Recover jobs whose previous claimant died or timed out. First fail jobs
     // whose attempts budget is already exhausted so poison pills cannot spin.
     await c.env.DB.batch([

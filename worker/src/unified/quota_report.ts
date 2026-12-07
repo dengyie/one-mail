@@ -20,7 +20,7 @@ import type { Context } from "hono";
 import {
     D1_ROWS_READ_LIMIT, D1_ROWS_WRITTEN_LIMIT, resolveDatabaseName, utcDateOf, viewD1Quota, type D1QuotaView,
 } from "../core/d1_quota.ts";
-import { D1_ROWS_READ_HOURLY_LIMIT, utcHourKeyOf } from "../core/d1_quota_limits.ts";
+import { D1_ROWS_READ_HOURLY_LIMIT, D1_STORAGE_LIMIT_BYTES, utcHourKeyOf } from "../core/d1_quota_limits.ts";
 import {
     createShardResponseBudget, fanOutShards, SHARD_LIST_MAX_BYTES, type ShardFetchOptions,
 } from "./shard_client.ts";
@@ -80,7 +80,10 @@ export const isD1QuotaView = (value: unknown): value is D1QuotaView => {
         && isFiniteNumber(v.flush_count)
         && typeof v.aggregation_mode === "string"
         && typeof v.confidence === "string"
-        && Array.isArray(v.accounting_issues);
+        && Array.isArray(v.accounting_issues)
+        && (v.db_size_bytes === undefined || v.db_size_bytes === null || isFiniteNumber(v.db_size_bytes))
+        && (v.db_size_limit === undefined || isFiniteNumber(v.db_size_limit))
+        && (v.db_size_pct === undefined || v.db_size_pct === null || isFiniteNumber(v.db_size_pct));
 };
 
 const unavailableReport = (
@@ -99,6 +102,9 @@ const unavailableReport = (
     rows_written_limit: D1_ROWS_WRITTEN_LIMIT,
     rows_read_pct: 0,
     rows_written_pct: 0,
+    db_size_bytes: null,
+    db_size_limit: D1_STORAGE_LIMIT_BYTES,
+    db_size_pct: null,
     hour_key: utcHourKeyOf(Date.now()),
     rows_read_hour: 0,
     rows_read_hour_limit: D1_ROWS_READ_HOURLY_LIMIT,

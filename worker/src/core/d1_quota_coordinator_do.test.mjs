@@ -212,3 +212,26 @@ test("DO restart retains replay dedup and shared KV throttle", async () => {
     assert.equal(body.snapshot.rows_read, 2);
     assert.equal(puts.length, 1);
 });
+
+test("coordinator stores and publishes db_size_bytes from delta payloads", async () => {
+    const state = makeState();
+    const puts = [];
+    const now = Date.UTC(2026, 9, 5, 12);
+    const object = new D1QuotaCoordinatorDurableObject(
+        state,
+        { D1_QUOTA_KV: { async put(...args) { puts.push(args); } } },
+        { now: () => now },
+    );
+    const response = await object.fetch(new Request("https://quota/quota/delta", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+            action: "delta", shard_id: "shard1", utc_date: "2026-10-05",
+            delta_id: "delta-size-01", rows_read: 10, rows_written: 2, db_size_bytes: 209_715_200, now,
+        }),
+    }));
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.snapshot.db_size_bytes, 209_715_200);
+    assert.equal(JSON.parse(puts[0][1]).db_size_bytes, 209_715_200);
+});

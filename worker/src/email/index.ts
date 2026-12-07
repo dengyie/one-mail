@@ -13,7 +13,7 @@ import { forwardEmail } from "./forward";
 import { runPostIngest, type PostIngestDeps } from "./post_ingest";
 import { EmailRuleSettings } from "../models";
 import { CONSTANTS } from "../constants";
-import { compressText } from "../gzip";
+import { compressText, isMailGzipEnabled } from "../gzip";
 import { saveUnifiedEmail } from "../unified/unified_store";
 import { enqueueUnifiedMirror, markUnifiedMirrorComplete } from "../unified/mirror_jobs.ts";
 
@@ -98,7 +98,7 @@ async function email(message: ForwardableEmailMessage, env: Bindings, ctx: Execu
             const lastRowId = (result.meta as { last_row_id?: unknown } | undefined)?.last_row_id;
             rawMailId = Number.isSafeInteger(lastRowId) ? Number(lastRowId) : null;
         };
-        if (getBooleanValue(env.ENABLE_MAIL_GZIP)) {
+        if (isMailGzipEnabled(env.ENABLE_MAIL_GZIP)) {
             let compressed: ArrayBuffer | null = null;
             try {
                 compressed = await compressText(parsedEmailContext.rawEmail);

@@ -45,10 +45,9 @@ CREATE TABLE IF NOT EXISTS emails (
     delivered_to TEXT,
     alias_addr TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase ON emails(to_addr COLLATE NOCASE, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(is_read, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(received_at DESC) WHERE is_read = 1;
+CREATE INDEX IF NOT EXISTS idx_emails_has_attachments_cursor ON emails(COALESCE(internal_date, received_at) DESC, id DESC) WHERE has_attachments = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
 CREATE TABLE IF NOT EXISTS attachment_gc (
     storage_key TEXT PRIMARY KEY,
@@ -71,6 +70,23 @@ const toExecScript = (sql: string): string =>
 export const initializeShardSchema = async (db: D1Database): Promise<void> => {
     try {
         await db.exec(toExecScript(SHARD_INIT_SQL));
+        const { results: existingIndexes } = await db.prepare(
+            `SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'emails'
+             AND name IN ('idx_emails_is_starred', 'idx_emails_received', 'idx_emails_source_received', 'idx_emails_read_received')`,
+        ).all<{ name: string; sql: string | null }>();
+        const idxMap = new Map((existingIndexes ?? []).map((r) => [r.name, (r.sql ?? "").toUpperCase()]));
+        const shardDropStmts: D1PreparedStatement[] = [];
+        for (const legacy of ["idx_emails_is_starred", "idx_emails_received", "idx_emails_source_received"]) {
+            if (idxMap.has(legacy)) shardDropStmts.push(db.prepare(`DROP INDEX IF EXISTS ${legacy}`));
+        }
+        const readIdxSql = idxMap.get("idx_emails_read_received") ?? "";
+        if (idxMap.has("idx_emails_read_received") && !readIdxSql.includes("WHERE")) {
+            shardDropStmts.push(
+                db.prepare(`DROP INDEX IF EXISTS idx_emails_read_received`),
+                db.prepare(`CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(received_at DESC) WHERE is_read = 1`),
+            );
+        }
+        if (shardDropStmts.length) await db.batch(shardDropStmts);
         await ensureAttachmentGcStorageKeySchema(db);
         // The legacy table may still use r2_key. Create dependent indexes and
         // triggers only after the locator column has been repaired. The trigger

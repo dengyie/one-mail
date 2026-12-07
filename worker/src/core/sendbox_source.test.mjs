@@ -136,6 +136,18 @@ test("list filter fail-closes on illegal q or empty source whitelist", () => {
   assert.deepEqual(ok.params, ["a@x.com", "user_ui", "%hi%", "%hi%"]);
 });
 
+test("buildSendboxListFilter formats created_at range bounds in UTC without wrapping the column", () => {
+  const filter = buildSendboxListFilter({
+    from: "2026-12-01T00:00:00Z",
+    to: "2026-12-07T23:59:59Z",
+  });
+  assert.equal(filter.empty, false);
+  assert.ok(filter.where.includes("created_at >= ?"));
+  assert.ok(filter.where.includes("created_at <= ?"));
+  assert.ok(!filter.where.includes("datetime(created_at)"));
+  assert.deepEqual(filter.params, ["2026-12-01 00:00:00", "2026-12-07 23:59:59"]);
+});
+
 test("unknown source matches NULL or the unknown token", () => {
   const filter = buildSendboxListFilter({ source: "unknown,user_ui" });
   assert.equal(filter.empty, false);

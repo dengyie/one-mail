@@ -66,6 +66,13 @@ export const claimMutationJobs = async (c: Context<HonoCustomType>) => {
     const now = Date.now();
     const leaseUntil = now + LEASE_MS;
 
+    const activeProbe = await c.env.DB.prepare(
+        `SELECT 1 AS active FROM mail_mutation_jobs WHERE status IN ('pending', 'processing') LIMIT 1`,
+    ).all<{ active: number }>();
+    if (!activeProbe.results?.length) {
+        return c.json({ jobs: [], lease_until: leaseUntil });
+    }
+
     await c.env.DB.batch([
         c.env.DB.prepare(
             `UPDATE mail_mutation_jobs

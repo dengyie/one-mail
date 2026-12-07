@@ -129,7 +129,19 @@ export async function upsert(c: Context<HonoCustomType>) {
                     skip_until = excluded.skip_until,
                     idle_alive = excluded.idle_alive,
                     poll_interval_seconds = excluded.poll_interval_seconds,
-                    updated_at = excluded.updated_at`,
+                    updated_at = excluded.updated_at
+                  WHERE aggregator_account_health.label IS NOT excluded.label
+                     OR aggregator_account_health.source IS NOT excluded.source
+                     OR aggregator_account_health.username IS NOT excluded.username
+                     OR aggregator_account_health.user_managed IS NOT excluded.user_managed
+                     OR aggregator_account_health.last_sync_at IS NOT excluded.last_sync_at
+                     OR aggregator_account_health.last_error IS NOT excluded.last_error
+                     OR aggregator_account_health.error_kind IS NOT excluded.error_kind
+                     OR aggregator_account_health.fail_count IS NOT excluded.fail_count
+                     OR aggregator_account_health.skip_until IS NOT excluded.skip_until
+                     OR aggregator_account_health.idle_alive IS NOT excluded.idle_alive
+                     OR aggregator_account_health.poll_interval_seconds IS NOT excluded.poll_interval_seconds
+                     OR (excluded.updated_at - aggregator_account_health.updated_at) >= 1200000`,
             );
             // 批量提交：一次 round-trip 写全部账号行（上报 ≤ 每 15min 一次）
             const statements = [];

@@ -275,13 +275,13 @@ export const buildSendboxListFilter = (input: {
 
     const fromBound = parseSendboxTimeBound(input.from ?? undefined);
     if (fromBound) {
-        clauses.push("datetime(created_at) >= datetime(?)");
-        params.push(fromBound);
+        clauses.push("created_at >= ?");
+        params.push(fromBound.slice(0, 19).replace("T", " "));
     }
     const toBound = parseSendboxTimeBound(input.to ?? undefined);
     if (toBound) {
-        clauses.push("datetime(created_at) <= datetime(?)");
-        params.push(toBound);
+        clauses.push("created_at <= ?");
+        params.push(toBound.slice(0, 19).replace("T", " "));
     }
 
     return {

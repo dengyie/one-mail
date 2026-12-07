@@ -11,13 +11,15 @@ import {
     safeMimeType,
 } from "./attachments.ts";
 import { uploadAttachmentObject } from "./storage_client.ts";
+import { compressHtmlBody } from "./html_body_codec.ts";
+import { stripHtmlToText } from "./verifcode.ts";
 
 export interface UnifiedEmailRow {
     id: string; source: string; account_id: string | null;
     from_addr: string; to_addr: string; subject: string;
     text_body: string; html_body: string;
     received_at: number; internal_date: number | null;
-    headers_json: string; is_read: number; flags_json: string;
+    headers_json: string | null; is_read: number; flags_json: string;
     attachments_json: string; raw_ref: string | null; imap_uid: string | null;
     updated_at: number;
     provider: string | null; source_folder: string | null; source_folder_id: string | null;
@@ -51,7 +53,7 @@ export function buildUnifiedEmailRow(
         html_body: parsed?.html ?? "",
         received_at: nowMs,
         internal_date: null,
-        headers_json: "{}",
+        headers_json: null,
         is_read: 0,
         flags_json: "[]",
         attachments_json: JSON.stringify(atts),
@@ -102,6 +104,10 @@ export async function saveUnifiedEmail(
     const { commonParseMail } = await import("../common.ts");
     const parsed = await commonParseMail({ rawEmail });
     const row = buildUnifiedEmailRow(parsed, toAddress, fromAddress, Date.now(), unifiedId || crypto.randomUUID());
+    if (!row.text_body.trim() && row.html_body) {
+        row.text_body = stripHtmlToText(row.html_body);
+    }
+    row.html_body = (await compressHtmlBody(row.html_body)) ?? "";
     const uploadedKeys: string[] = [];
     if (parsed?.attachments?.length) {
         if (!c.env.ATTACHMENT_STORAGE_URL || !c.env.ATTACHMENT_STORAGE_TOKEN) {

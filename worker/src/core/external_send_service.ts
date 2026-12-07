@@ -182,9 +182,10 @@ export const enqueueExternalSend = async (
             }
             resolvedAttachments = resolution.attachments;
         }
+        const { content: _omitContent, ...metaPayload } = routedPayload;
         const payloadJson = JSON.stringify(resolvedAttachments.length
-            ? { ...routedPayload, attachments: resolvedAttachments }
-            : routedPayload);
+            ? { ...metaPayload, attachments: resolvedAttachments }
+            : metaPayload);
 
         const outcome = await enqueueJobWithAttachments(c.env.DB, userId, {
             id,

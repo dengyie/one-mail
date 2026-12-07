@@ -94,3 +94,63 @@ export async function pruneTerminalJobs(
         idempotency: deletedRows(idempotency),
     };
 }
+
+const isMissingAuxiliaryTable = (error: unknown, table: string): boolean =>
+    new RegExp(`no such table:\\s*(?:[A-Za-z0-9_]+\\.)?${table}\\b`, "i").test(String(error));
+
+const sqliteIsoCutoff = (days: number, nowMs: number): string =>
+    new Date(nowMs - boundedDays(days) * 24 * 60 * 60 * 1000).toISOString().slice(0, 19).replace("T", " ");
+
+export async function pruneAuxiliaryLogs(
+    env: Bindings,
+    batchLimit: number = DEFAULT_PRUNE_BATCH,
+): Promise<{ auditLogs: number; backupRuns: number; accountLifecycle: number }> {
+    if (isShardMode(env)) {
+        return { auditLogs: 0, backupRuns: 0, accountLifecycle: 0 };
+    }
+    const now = Date.now();
+    const limit = boundedBatch(batchLimit);
+    const ms90d = now - 90 * 24 * 60 * 60 * 1000;
+    const ms30d = now - 30 * 24 * 60 * 60 * 1000;
+    const iso90d = sqliteIsoCutoff(90, now);
+
+    let auditLogs = 0;
+    try {
+        auditLogs = deletedRows(await env.DB.prepare(
+            `DELETE FROM audit_logs
+              WHERE rowid IN (
+                  SELECT rowid FROM audit_logs WHERE created_at < ? LIMIT ?
+              )`,
+        ).bind(iso90d, limit).run());
+    } catch (error) {
+        if (!isMissingAuxiliaryTable(error, "audit_logs")) throw error;
+    }
+
+    let backupRuns = 0;
+    try {
+        backupRuns = deletedRows(await env.DB.prepare(
+            `DELETE FROM backup_runs
+              WHERE rowid IN (
+                  SELECT rowid FROM backup_runs
+                   WHERE status != 'running' AND started_at < ? LIMIT ?
+              )`,
+        ).bind(ms90d, limit).run());
+    } catch (error) {
+        if (!isMissingAuxiliaryTable(error, "backup_runs")) throw error;
+    }
+
+    let accountLifecycle = 0;
+    try {
+        accountLifecycle = deletedRows(await env.DB.prepare(
+            `DELETE FROM mail_account_lifecycle
+              WHERE rowid IN (
+                  SELECT rowid FROM mail_account_lifecycle
+                   WHERE state = 'purged' AND purged_at IS NOT NULL AND purged_at < ? LIMIT ?
+              )`,
+        ).bind(ms30d, limit).run());
+    } catch (error) {
+        if (!isMissingAuxiliaryTable(error, "mail_account_lifecycle")) throw error;
+    }
+
+    return { auditLogs, backupRuns, accountLifecycle };
+}

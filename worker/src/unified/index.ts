@@ -55,6 +55,7 @@ import {
 } from "../quota.ts";
 import { attachmentDownloadRateLimit, downloadAttachment, uploadAttachment } from "./attachment_routes.ts";
 import { publicAttachmentJson, safeAttachmentId } from "./attachments.ts";
+import { hydrateEmailRowHtml } from "./html_body_codec.ts";
 import { decideUserTokenAuth } from "./user_token_auth.ts";
 
 const api = new Hono<HonoCustomType>();
@@ -308,9 +309,10 @@ const getEmail = async (c: Context<HonoCustomType>) => {
         if (!(await checkRowAccess(c, row))) {
             return c.json({ error: "forbidden" }, 403);
         }
+        const hydrated = await hydrateEmailRowHtml(row as Record<string, unknown>);
         return c.json(withUnifiedAliasFields({
-            ...row,
-            attachments_json: publicAttachmentJson((row as Record<string, unknown>).attachments_json),
+            ...hydrated,
+            attachments_json: publicAttachmentJson(hydrated.attachments_json),
         }));
     }
     if (!hasRemoteShards(map)) return c.json({ error: "not found" }, 404);

@@ -68,9 +68,9 @@ test('claimMutationJobs stays at a constant round-trip budget for a full 20-job 
     const res = await claimMutationJobs(claimContext(db, 20))
     assert.equal(res.body.jobs.length, 20)
     assert.ok(res.body.lease_until > 0)
-    // recover+collapse batch (1) + candidate select (1) + lease batch (1) + claimed select (1)
-    assert.ok(roundtrips.total <= 4,
-        `expected <=4 D1 round trips for 20 jobs, got ${roundtrips.total}`)
+    // active probe (1) + recover+collapse batch (1) + candidate select (1) + lease batch (1) + claimed select (1)
+    assert.ok(roundtrips.total <= 5,
+        `expected <=5 D1 round trips for 20 jobs, got ${roundtrips.total}`)
 })
 
 test('claimLegacyMutationJobs stays at a constant round-trip budget for a full batch', async () => {
@@ -90,6 +90,16 @@ test('claimOutboundJobs stays at a constant round-trip budget for a full 50-job 
     const res = await claimOutboundJobs(claimContext(db, 50))
     assert.equal(res.body.jobs.length, 50)
     assert.ok(res.body.lease_until > 0)
-    assert.ok(roundtrips.total <= 4,
-        `expected <=4 D1 round trips for 50 jobs, got ${roundtrips.total}`)
+    assert.ok(roundtrips.total <= 5,
+        `expected <=5 D1 round trips for 50 jobs, got ${roundtrips.total}`)
+})
+
+test('claimMutationJobs and claimOutboundJobs short-circuit without batch writes when queue is idle', async () => {
+    for (const claim of [claimMutationJobs, claimOutboundJobs]) {
+        const { db, roundtrips } = makeClaimingDb({ candidates: [], claimed: [] })
+        const res = await claim(claimContext(db, 20))
+        assert.deepEqual(res.body.jobs, [])
+        assert.equal(roundtrips.total, 1)
+        assert.equal(roundtrips.batch, 0)
+    }
 })

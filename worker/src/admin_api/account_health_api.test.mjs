@@ -59,6 +59,8 @@ test("upsert writes daemon heartbeat and account rows via batch", async () => {
     assert.deepEqual(heartbeat.args.slice(1, 4), [2, "127.0.0.1:7897", "0.1.0"]);
     const accountRow = db.statements.find((s) => s.sql.includes("aggregator_account_health"));
     assert.ok(accountRow);
+    assert.match(accountRow.sql, /WHERE aggregator_account_health\.label IS NOT excluded\.label/);
+    assert.match(accountRow.sql, /\(excluded\.updated_at - aggregator_account_health\.updated_at\) >= 1200000/);
     // idle_alive boolean coerced to 1, user_managed false to 0
     assert.equal(accountRow.args[4], 0);
     assert.equal(accountRow.args[10], 1);

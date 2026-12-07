@@ -40,14 +40,17 @@ CREATE TABLE IF NOT EXISTS emails (
     delivered_to TEXT,
     alias_addr TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
     ON emails(to_addr COLLATE NOCASE, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
     ON emails(alias_addr COLLATE NOCASE, received_at DESC)
     WHERE alias_addr IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(is_read, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_emails_read_received
+    ON emails(received_at DESC)
+    WHERE is_read = 1;
+CREATE INDEX IF NOT EXISTS idx_emails_has_attachments_cursor
+    ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
+    WHERE has_attachments = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
 CREATE TABLE IF NOT EXISTS attachment_gc (
     storage_key TEXT PRIMARY KEY,

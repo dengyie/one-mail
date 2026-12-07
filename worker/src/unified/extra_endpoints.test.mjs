@@ -242,3 +242,38 @@ test("getMetaOptions exposes observed and configured aliases without changing to
     const configuredSql = captured.find(sql => sql.includes("FROM user_mail_accounts"));
     assert.ok(configuredSql.includes("json_each(?)"));
 });
+
+test("verifCodes guards against gz1 html_body and uses COALESCE cursor sort; getMetaOptions caches via KV", async () => {
+    const { c, captured } = makeCtx({}, [CODE_ROW]);
+    await verifCodes(c);
+    const { sql } = captured();
+    assert.ok(sql.includes("substr(html_body, 1, 4) != 'gz1:'"));
+    assert.ok(sql.includes("COALESCE(internal_date, received_at) >= ? ORDER BY COALESCE(internal_date, received_at) DESC, id DESC LIMIT 50"));
+
+    const kvStore = new Map();
+    const kv = {
+        get: async (k) => kvStore.get(k) ?? null,
+        put: async (k, v) => { kvStore.set(k, v); },
+    };
+    let dbQueries = 0;
+    const makeDb = () => ({
+        prepare() {
+            dbQueries += 1;
+            return { bind() { return this; }, async all() { return { results: [] }; } };
+        },
+    });
+    const ctx1 = {
+        req: { query: () => ({}) },
+        env: { DB: makeDb(), KV: kv },
+        get: (key) => (key === "unifiedUserAuth" ? { isAdmin: true } : undefined),
+        json: (body, status) => ({ body, status }),
+    };
+    await getMetaOptions(ctx1);
+    assert.equal(dbQueries, 4);
+    const ctx2 = {
+        ...ctx1,
+        env: { DB: makeDb(), KV: kv },
+    };
+    await getMetaOptions(ctx2);
+    assert.equal(dbQueries, 4, "KV cache should serve fresh meta across isolate DB handles without querying D1");
+});

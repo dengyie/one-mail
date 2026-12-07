@@ -37,7 +37,7 @@ export const fetchAddressVerifCodes = async (
                 CASE WHEN (text_body IS NOT NULL AND trim(text_body) != '')
                      THEN substr(text_body, 1, 3000)
                      ELSE '' END AS text_body,
-                CASE WHEN (text_body IS NULL OR trim(text_body) = '')
+                CASE WHEN ((text_body IS NULL OR trim(text_body) = '') AND html_body IS NOT NULL AND substr(html_body, 1, 4) != 'gz1:')
                      THEN substr(html_body, 1, 3000)
                      ELSE '' END AS html_body,
                 from_addr, to_addr, received_at, source FROM emails

@@ -6,6 +6,8 @@
 
 export const D1_ROWS_READ_LIMIT = 5_000_000;
 export const D1_ROWS_WRITTEN_LIMIT = 100_000;
+export const D1_STORAGE_LIMIT_BYTES = 500 * 1024 * 1024;
+export const D1_RETENTION_WRITE_BUDGET_CEILING = 65_000;
 
 // Free-tier daily limits: the hourly gate allows 20% of the daily read budget
 // per UTC hour. A flat 1/24 split (2026-11-19 design, #187) proved too tight in
@@ -63,6 +65,7 @@ export type D1QuotaSnapshot = {
     rows_written: number;
     flushed_at: number;
     flush_count: number;
+    db_size_bytes?: number;
 };
 
 export type D1QuotaView = {
@@ -74,6 +77,9 @@ export type D1QuotaView = {
     rows_written_limit: number;
     rows_read_pct: number;
     rows_written_pct: number;
+    db_size_bytes: number | null;
+    db_size_limit: number;
+    db_size_pct: number | null;
     hour_key: string;
     rows_read_hour: number;
     rows_read_hour_limit: number;
@@ -88,6 +94,9 @@ export type D1QuotaView = {
 };
 
 export const isSafeCounter = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+export const isSafeSizeBytes = (value: unknown): value is number =>
     typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 export const checkedSum = (left: number, right: number): number => {

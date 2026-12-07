@@ -6,13 +6,17 @@ import { CleanupSettings } from './models';
 import { executeCustomSqlCleanup } from './admin_api/cleanup_api';
 import {
     cleanupMirroredRawMails,
+    cleanupOldPurgedEmails,
     cleanupReadEmails,
+    cleanupSpamTrashEmails,
+    compressLegacyHtmlBodies,
     purgeLegacyEmailHeaders,
     purgeOldEmailBodies,
 } from './unified/retention';
-import { pruneTerminalJobs } from './unified/job_pruning';
+import { pruneAuxiliaryLogs, pruneTerminalJobs } from './unified/job_pruning';
 import { reconcileSendMailLimitReservations, countUnknownSendMailReservations } from './mails_api/send_mail_limit_utils';
-import { isShardMode, resolveShardId } from './core/d1_quota.ts';
+import { isShardMode, resolveShardId, viewD1Quota } from './core/d1_quota.ts';
+import { D1_RETENTION_WRITE_BUDGET_CEILING } from './core/d1_quota_limits.ts';
 import { processUnifiedMirrorJobs, reconcileUnifiedMirrorJobs } from './unified/mirror_jobs.ts';
 import { maybeRunScheduledBackup } from './backup/backup_service.ts';
 
@@ -23,6 +27,28 @@ const RETENTION_LOCK_NAME = "one-mail:retention";
 const RETENTION_LOCK_TTL_MS = 30 * 60 * 1000;
 const RETENTION_BATCH_LIMIT = 500;
 const RETENTION_MAX_BATCHES = 4;
+const MB = 1024 * 1024;
+const STORAGE_WARNING_BYTES = 350 * MB;
+const STORAGE_CRITICAL_BYTES = 425 * MB;
+
+type RetentionPolicy = {
+    tier: "normal" | "warning" | "critical";
+    bodyDays: number;
+    readDays: number;
+    rawDays: number;
+    spamTrashDays: number;
+    emergencyPurgedDays: number | null;
+};
+
+function selectRetentionPolicy(dbSizeBytes: number | null): RetentionPolicy {
+    if (dbSizeBytes !== null && dbSizeBytes >= STORAGE_CRITICAL_BYTES) {
+        return { tier: "critical", bodyDays: 7, readDays: 30, rawDays: 1, spamTrashDays: 7, emergencyPurgedDays: 180 };
+    }
+    if (dbSizeBytes !== null && dbSizeBytes >= STORAGE_WARNING_BYTES) {
+        return { tier: "warning", bodyDays: 14, readDays: 60, rawDays: 2, spamTrashDays: 14, emergencyPurgedDays: null };
+    }
+    return { tier: "normal", bodyDays: 30, readDays: 90, rawDays: 7, spamTrashDays: 30, emergencyPurgedDays: null };
+}
 
 function retentionNames(env: Bindings): { success: string; attempt: string; lock: string } {
     const suffix = isShardMode(env) ? `:${resolveShardId(env)}` : "";
@@ -140,16 +166,48 @@ export async function scheduled(event: ScheduledEvent, env: Bindings, ctx: any) 
         // repeatedly consuming D1 quota until the next retry window.
         await env.KV.put(names.attempt, String(now), { expirationTtl: 24 * 60 * 60 });
 
-        const p = await purgeOldEmailBodies(env, 30, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
+        let quota = null;
+        try {
+            quota = await viewD1Quota(env);
+        } catch (error) {
+            console.warn("one-mail d1 quota check unavailable; continuing with normal retention policy", error);
+        }
+        if (quota && quota.rows_written >= D1_RETENTION_WRITE_BUDGET_CEILING) {
+            console.log("one-mail retention skipped (daily rows_written budget ceiling)", JSON.stringify({
+                rows_written: quota.rows_written,
+                ceiling: D1_RETENTION_WRITE_BUDGET_CEILING,
+            }));
+            return;
+        }
+        const policy = selectRetentionPolicy(quota?.db_size_bytes ?? null);
+        if (policy.tier !== "normal") {
+            console.log("one-mail retention escalated policy:", JSON.stringify(policy));
+        }
+
+        const p = await purgeOldEmailBodies(env, policy.bodyDays, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
         console.log("one-mail body retention purge:", JSON.stringify(p));
         const lh = await purgeLegacyEmailHeaders(env, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
         if (lh.purged > 0) {
             console.log("one-mail legacy header purge:", JSON.stringify(lh));
         }
-        const r = await cleanupReadEmails(env, 90, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
+        const gz = await compressLegacyHtmlBodies(env, 100, 2);
+        if (gz.compressed > 0) {
+            console.log("one-mail html gzip backfill:", JSON.stringify(gz));
+        }
+        const st = await cleanupSpamTrashEmails(env, policy.spamTrashDays, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
+        if (st.deleted > 0) {
+            console.log("one-mail spam/trash retention cleanup:", JSON.stringify(st));
+        }
+        const r = await cleanupReadEmails(env, policy.readDays, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
         console.log("one-mail retention cleanup:", JSON.stringify(r));
+        if (policy.emergencyPurgedDays !== null) {
+            const ep = await cleanupOldPurgedEmails(env, policy.emergencyPurgedDays, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
+            if (ep.deleted > 0) {
+                console.log("one-mail emergency purged-row cleanup:", JSON.stringify(ep));
+            }
+        }
         if (!shardMode) {
-            const rm = await cleanupMirroredRawMails(env, 60, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
+            const rm = await cleanupMirroredRawMails(env, policy.rawDays, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
             if (rm.deleted > 0) {
                 console.log("one-mail raw_mails retention cleanup:", JSON.stringify(rm));
             }
@@ -159,9 +217,11 @@ export async function scheduled(event: ScheduledEvent, env: Bindings, ctx: any) 
         // window as the mail retention above, so a cron tick can never turn into
         // an unbounded delete pass.
         try {
-            const pruned = await pruneTerminalJobs(env);
-            if (pruned.mutation > 0 || pruned.outbound > 0 || pruned.idempotency > 0) {
-                console.log("one-mail terminal job pruning:", JSON.stringify(pruned));
+            const pruned = await pruneTerminalJobs(env, 14, RETENTION_BATCH_LIMIT);
+            const aux = shardMode ? { auditLogs: 0, backupRuns: 0, accountLifecycle: 0 } : await pruneAuxiliaryLogs(env, RETENTION_BATCH_LIMIT);
+            if (pruned.mutation > 0 || pruned.outbound > 0 || pruned.idempotency > 0
+                || aux.auditLogs > 0 || aux.backupRuns > 0 || aux.accountLifecycle > 0) {
+                console.log("one-mail terminal job pruning:", JSON.stringify({ ...pruned, ...aux }));
             }
         } catch (error) {
             console.error("one-mail terminal job pruning failed", error);

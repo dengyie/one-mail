@@ -13,7 +13,7 @@ registerHooks({ resolve(specifier, context, next) {
             "./models": "export const CleanupSettings={}",
             "./admin_api/cleanup_api": "export const executeCustomSqlCleanup=async()=>{}",
             "./mails_api/send_mail_limit_utils": "export const reconcileSendMailLimitReservations=async()=>{throw new Error('sendbox forbidden')};export const countUnknownSendMailReservations=async()=>0",
-            "./unified/retention": "export const purgeOldEmailBodies=async()=>{globalThis.shardCronScans++;if(globalThis.shardCronFailure)throw new Error('retention failed');return{purged:0}};export const purgeLegacyEmailHeaders=async()=>({purged:0,limited:false});export const cleanupReadEmails=async()=>{globalThis.shardCronScans++;return{deleted:0}};export const cleanupMirroredRawMails=async()=>({deleted:0,limited:false})",
+            "./unified/retention": "export const purgeOldEmailBodies=async(_e,days)=>{globalThis.shardCronScans++;globalThis.shardCronLastPolicy=globalThis.shardCronLastPolicy||{};globalThis.shardCronLastPolicy.bodyDays=days;if(globalThis.shardCronFailure)throw new Error('retention failed');return{purged:0}};export const purgeLegacyEmailHeaders=async()=>({purged:0,limited:false});export const compressLegacyHtmlBodies=async()=>({compressed:0,limited:false});export const cleanupSpamTrashEmails=async()=>({deleted:0,limited:false});export const cleanupOldPurgedEmails=async()=>{globalThis.shardCronEmergencyCalled=true;return{deleted:0,limited:false}};export const cleanupReadEmails=async(_e,days)=>{globalThis.shardCronScans++;globalThis.shardCronLastPolicy=globalThis.shardCronLastPolicy||{};globalThis.shardCronLastPolicy.readDays=days;return{deleted:0}};export const cleanupMirroredRawMails=async()=>({deleted:0,limited:false})",
             "./unified/mirror_jobs.ts": "export const reconcileUnifiedMirrorJobs=async()=>0;export const processUnifiedMirrorJobs=async()=>({succeeded:0,retried:0,dropped:0})",
         };
         if (replacements[specifier]) return { url: `data:text/javascript,${encodeURIComponent(replacements[specifier])}`, shortCircuit: true };
@@ -22,6 +22,7 @@ registerHooks({ resolve(specifier, context, next) {
     return next(specifier, context);
 } });
 const { scheduled } = await import("./scheduled.ts");
+const { resetD1QuotaStateForTests } = await import("./core/d1_quota.ts");
 function fixture({ shardMode = true } = {}) {
     const sqlite = new DatabaseSync(":memory:");
     sqlite.exec("CREATE TABLE scheduled_locks(name TEXT PRIMARY KEY,owner TEXT NOT NULL,locked_until INTEGER NOT NULL)");
@@ -35,6 +36,8 @@ function fixture({ shardMode = true } = {}) {
     globalThis.shardCronFailure = false;
     globalThis.shardCronSettingsFailure = false;
     globalThis.shardCronSetting = null;
+    globalThis.shardCronLastPolicy = {};
+    globalThis.shardCronEmergencyCalled = false;
     if (!shardMode) delete env.SHARD_MODE;
     return { sqlite, env, store, lockCount: () => sqlite.prepare("SELECT count(*) n FROM scheduled_locks").get().n };
 }
@@ -99,4 +102,28 @@ test("cooldown exit never touches scheduled_locks", async () => {
     await scheduled({}, f.env, {});
     assert.equal(dbCalls, 0);
     f.sqlite.close();
+});
+test("retention skips writes when daily rows_written reaches budget ceiling and escalates above 425MB", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    resetD1QuotaStateForTests();
+    const f = fixture();
+    await f.env.KV.put(`one-mail:d1quota:${today}`, JSON.stringify({
+        v: 1, shard_id: "shard1", utc_date: today, rows_read: 1000, rows_written: 70_000,
+        flushed_at: Date.now(), flush_count: 1, db_size_bytes: 100 * 1024 * 1024,
+    }));
+    await scheduled({}, f.env, {});
+    assert.equal(globalThis.shardCronScans, 0);
+    assert.ok(!f.store.has("one-mail:retention:last-success:shard1"));
+
+    resetD1QuotaStateForTests();
+    const f2 = fixture();
+    await f2.env.KV.put(`one-mail:d1quota:${today}`, JSON.stringify({
+        v: 1, shard_id: "shard1", utc_date: today, rows_read: 1000, rows_written: 1_000,
+        flushed_at: Date.now(), flush_count: 1, db_size_bytes: 450 * 1024 * 1024,
+    }));
+    await scheduled({}, f2.env, {});
+    assert.deepEqual(globalThis.shardCronLastPolicy, { bodyDays: 7, readDays: 30 });
+    assert.equal(globalThis.shardCronEmergencyCalled, true);
+    f.sqlite.close();
+    f2.sqlite.close();
 });

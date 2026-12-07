@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   cleanupMirroredRawMails,
+  cleanupOldPurgedEmails,
   cleanupReadEmails,
+  cleanupSpamTrashEmails,
+  compressLegacyHtmlBodies,
   cutoffMs,
   purgeLegacyEmailHeaders,
   purgeOldEmailBodies,
@@ -318,7 +321,7 @@ test("a shard without the outbound table keeps draining the primary GC set", asy
   assert.deepEqual(gcDeleted, [gcKey]);
 });
 
-test("purgeOldEmailBodies clears headers_json and purgeLegacyEmailHeaders marks KV when drained", async () => {
+test("purgeOldEmailBodies handles NULL text_body and purgeLegacyEmailHeaders uses rowid cursor", async () => {
   const calls = [];
   const kvStore = new Map();
   const db = {
@@ -327,6 +330,7 @@ test("purgeOldEmailBodies clears headers_json and purgeLegacyEmailHeaders marks 
         bind(...params) {
           calls.push({ sql, params });
           return {
+            all: async () => ({ results: sql.includes("needs_clear") ? [{ rowid: 7, needs_clear: 1 }] : [] }),
             run: async () => ({ meta: { changes: 1 } }),
           };
         },
@@ -340,15 +344,93 @@ test("purgeOldEmailBodies clears headers_json and purgeLegacyEmailHeaders marks 
   const bodyRes = await purgeOldEmailBodies({ DB: db, KV: kv }, 30, 10, 2);
   assert.equal(bodyRes.purged, 1);
   assert.match(calls[0].sql, /headers_json = NULL/);
+  assert.match(calls[0].sql, /COALESCE\(text_body, ''\) != '\[Body purged for retention\]'/);
 
   const first = await purgeLegacyEmailHeaders({ DB: db, KV: kv }, 10, 2);
   assert.deepEqual(first, { purged: 1, limited: false });
+  assert.equal(kvStore.get("one-mail:retention:headers-cursor-rowid"), "7");
   assert.equal(kvStore.get("one-mail:retention:headers-backfill-done"), "1");
 
   const callsBeforeSecond = calls.length;
   const second = await purgeLegacyEmailHeaders({ DB: db, KV: kv }, 10, 2);
   assert.deepEqual(second, { purged: 0, limited: false, skipped: true });
   assert.equal(calls.length, callsBeforeSecond);
+});
+
+test("compressLegacyHtmlBodies gzips large HTML rows via batch and backfills empty text_body", async () => {
+  const kvStore = new Map();
+  const batchCalls = [];
+  const longHtml = `<html><body><p>${"Newsletter block content ".repeat(120)}</p></body></html>`;
+  const rowsByCursor = new Map([
+    [0, [
+      { rowid: 1, text_body: "", html_body: longHtml },
+      { rowid: 2, text_body: "short", html_body: "<p>small</p>" },
+    ]],
+  ]);
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          return {
+            sql,
+            params,
+            all: async () => ({ results: rowsByCursor.get(params[0]) ?? [] }),
+          };
+        },
+      };
+    },
+    async batch(stmts) {
+      batchCalls.push(stmts.map((s) => ({ sql: s.sql, params: s.params })));
+      return stmts.map(() => ({ meta: { changes: 1 } }));
+    },
+  };
+  const kv = {
+    get: async (k) => kvStore.get(k) ?? null,
+    put: async (k, v) => { kvStore.set(k, v); },
+  };
+  const res = await compressLegacyHtmlBodies({ DB: db, KV: kv }, 10, 2);
+  assert.deepEqual(res, { compressed: 1, limited: false });
+  assert.equal(batchCalls.length, 1);
+  assert.equal(batchCalls[0].length, 1);
+  const [compressedHtml, fallbackText, rowid] = batchCalls[0][0].params;
+  assert.ok(compressedHtml.startsWith("gz1:"));
+  assert.ok(compressedHtml.length < longHtml.length);
+  assert.ok(fallbackText.includes("Newsletter block content"));
+  assert.equal(rowid, 1);
+  assert.equal(kvStore.get("one-mail:retention:html-gz-cursor-rowid"), "2");
+  assert.equal(kvStore.get("one-mail:retention:html-gz-backfill-done"), "1");
+});
+
+test("cleanupSpamTrashEmails falls back cleanly on shard without mail_account_folders and cleanupOldPurgedEmails deletes purged rows", async () => {
+  const calls = [];
+  let failFolders = true;
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          calls.push({ sql, params });
+          return {
+            run: async () => {
+              if (failFolders && sql.includes("mail_account_folders")) {
+                failFolders = false;
+                throw new Error("no such table: mail_account_folders");
+              }
+              return { meta: { changes: 2 } };
+            },
+          };
+        },
+      };
+    },
+  };
+  const stRes = await cleanupSpamTrashEmails({ DB: db }, 30, 500, 1);
+  assert.deepEqual(stRes, { deleted: 2, limited: false });
+  assert.equal(calls.length, 2);
+  assert.doesNotMatch(calls[1].sql, /mail_account_folders/);
+
+  const epRes = await cleanupOldPurgedEmails({ DB: db }, 180, 500, 1);
+  assert.deepEqual(epRes, { deleted: 2, limited: false });
+  assert.match(calls[2].sql, /html_body IS NULL/);
+  assert.match(calls[2].sql, /\[Body purged for retention\]/);
 });
 
 test("cleanupMirroredRawMails only deletes mirrored rows before cutoff", async () => {

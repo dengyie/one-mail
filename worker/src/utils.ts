@@ -2,7 +2,7 @@ import { Context } from "hono";
 import { createMimeMessage } from "mimetext";
 import { CONSTANTS } from "./constants.ts";
 import { normalizeRawMailAddress } from "./unified/addr_case.ts";
-import { compressText } from "./gzip.ts";
+import { compressText, isMailGzipEnabled } from "./gzip.ts";
 import { getSetting, saveSetting, getJsonSetting, getJsonSettingStrict, deleteSetting } from './core/settings.ts';
 // settings 表读写唯一实现已迁至 core/settings.ts。此处既以 named re-export 保持
 // `import { getSetting, ... } from '../utils'` 调用方不变，又在 default 对象里引用同名
@@ -347,7 +347,7 @@ export const sendAdminInternalMail = async (
         const message_id = Math.random().toString(36).substring(2, 15);
         const rawText = msg.asRaw();
         let success = false;
-        if (getBooleanValue(c.env.ENABLE_MAIL_GZIP)) {
+        if (isMailGzipEnabled(c.env.ENABLE_MAIL_GZIP)) {
             let compressed: ArrayBuffer | null = null;
             try {
                 compressed = await compressText(rawText);
