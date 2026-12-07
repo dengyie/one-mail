@@ -140,20 +140,21 @@ jobs:
             fi
           }
           trap cleanup_remote_stage EXIT
-          retry_xfer() {
-            local attempt out rc mode="$1"; shift
+          retry_scp() {
+            local attempt out rc
             for attempt in 1 2 3 4; do
               rc=0
-              if [ "$mode" = "scp" ]; then out=$(scp "${SCP_OPTS[@]}" "$@" 2>&1) || rc=$?; else out=$(ssh "${SSH_OPTS[@]}" "$@" 2>&1) || rc=$?; fi
+              out=$(scp "${SCP_OPTS[@]}" "$@" 2>&1) || rc=$?
               [ "$rc" -eq 0 ] && return 0
               printf '%s' "$out" | grep -qE 'kex_exchange_identification|Connection reset|Connection closed' || { printf '%s\n' "$out" >&2; return "$rc"; }
               echo "Transfer attempt $attempt reset; retrying in $((attempt * 5))s" >&2; sleep $((attempt * 5))
             done
             printf '%s\n' "$out" >&2; return 1
           }
-          retry_xfer scp /tmp/one-mail-aggregator.tgz "$USER@$LH_SSH_HOST:$REMOTE_STAGE/aggregator.tgz"
+          retry_scp /tmp/one-mail-aggregator.tgz "$USER@$LH_SSH_HOST:$REMOTE_STAGE/aggregator.tgz"
           for attempt in 1 2 3 4; do
             rc=0
+            # shellcheck disable=SC2029 # Intentional: expand validated runner REMOTE_STAGE path locally.
             out=$(printf '%s' "$ATTACHMENT_STORAGE_TOKEN" | ssh "${SSH_OPTS[@]}" "$USER@$LH_SSH_HOST" "umask 077; cat > '$REMOTE_STAGE/attachment-storage.token'; chmod 0600 '$REMOTE_STAGE/attachment-storage.token'" 2>&1) || rc=$?
             [ "$rc" -eq 0 ] && break
             printf '%s' "$out" | grep -qE 'kex_exchange_identification|Connection reset|Connection closed' || { printf '%s\n' "$out" >&2; exit "$rc"; }
@@ -169,6 +170,7 @@ jobs:
             fi
             for attempt in 1 2 3 4; do
               rc=0
+              # shellcheck disable=SC2029 # Intentional: expand validated runner REMOTE_STAGE path locally.
               out=$(printf '%s' "$D1_BACKUP_API_TOKEN" | ssh "${SSH_OPTS[@]}" "$USER@$LH_SSH_HOST" "umask 077; cat > '$REMOTE_STAGE/d1-backup.token'; chmod 0600 '$REMOTE_STAGE/d1-backup.token'" 2>&1) || rc=$?
               [ "$rc" -eq 0 ] && break
               printf '%s' "$out" | grep -qE 'kex_exchange_identification|Connection reset|Connection closed' || { printf '%s\n' "$out" >&2; exit "$rc"; }
@@ -179,6 +181,7 @@ jobs:
             echo "D1_BACKUP_API_TOKEN is not set; the D1 backup program stays disabled"
           fi
 
+          # shellcheck disable=SC2029 # Intentional: expand validated runner REMOTE_STAGE path locally.
           ssh "${SSH_OPTS[@]}" "$USER@$LH_SSH_HOST" "REMOTE_STAGE='$REMOTE_STAGE' bash -s" <<'REMOTE'
           set -euo pipefail
           BASE=/opt/one-mail-agg
