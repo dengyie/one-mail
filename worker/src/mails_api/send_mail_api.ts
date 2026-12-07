@@ -1,4 +1,5 @@
 import { Context, Hono } from 'hono';
+import { getBooleanValue, getDomains } from '../utils';
 import { verifyActiveAddressJwt } from '../core/auth';
 import i18n from '../i18n';
 import { resolveSendMailSource } from '../core/sendbox_source';
@@ -169,7 +170,7 @@ api.get('/api/sendbox', async (c) => {
 
 api.delete('/api/sendbox/:id', async (c) => {
     const msgs = i18n.getMessagesbyContext(c);
-    if (!c.env.ENABLE_USER_DELETE_EMAIL) {
+    if (!getBooleanValue(c.env.ENABLE_USER_DELETE_EMAIL)) {
         return c.text(msgs.UserDeleteEmailDisabledMsg, 403);
     }
     const { address } = c.get('jwtPayload');

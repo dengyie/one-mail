@@ -2,7 +2,7 @@ import { Context } from "hono";
 import { verifyActiveAddressJwt } from "../core/auth";
 import { CONSTANTS } from "../constants";
 import { bindTelegramAddress, jwtListToAddressData, tgUserNewAddress, unbindTelegramAddress } from "./common";
-import { checkIsAdmin, getBooleanValue } from "../utils";
+import { getBooleanValue } from "../utils";
 import { resolveRawEmailRow } from "../gzip";
 import type { RawMailRow } from "../models";
 import { TelegramSettings } from "./settings";
@@ -61,10 +61,19 @@ const checkTelegramAuth = async (
     return userId;
 }
 
+async function checkTelegramAllowList(c: Context<HonoCustomType>, userId: string): Promise<void> {
+    if (!c.env.KV) return;
+    const settings = await c.env.KV.get<TelegramSettings>(CONSTANTS.TG_KV_SETTINGS_KEY, "json");
+    if (settings?.enableAllowList && !settings.allowList?.includes(userId)) {
+        throw Error("User is not in allowList");
+    }
+}
+
 async function getTelegramBindAddress(c: Context<HonoCustomType>): Promise<Response> {
     const { initData } = await c.req.json();
     try {
         const userId = await checkTelegramAuth(c, initData);
+        await checkTelegramAllowList(c, userId);
         // get the address list from the KV
         const jwtList = await c.env.KV.get<string[]>(`${CONSTANTS.TG_KV_PREFIX}:${userId}`, 'json') || [];
         const res = [];
@@ -92,6 +101,7 @@ async function newTelegramAddress(c: Context<HonoCustomType>): Promise<Response>
     // checkTelegramAuth 的 initData HMAC 签名校验，已是强鉴权，盾属多余摩擦。
     try {
         const userId = await checkTelegramAuth(c, initData);
+        await checkTelegramAllowList(c, userId);
         // get the address list from the KV
         const res = await tgUserNewAddress(
             c,
@@ -112,6 +122,7 @@ async function bindAddress(c: Context<HonoCustomType>): Promise<Response> {
     const msgs = i18n.getMessagesbyContext(c);
     try {
         const userId = await checkTelegramAuth(c, initData);
+        await checkTelegramAllowList(c, userId);
         await bindTelegramAddress(c, userId, jwt, msgs);
         return c.json({ success: true });
     }
@@ -124,6 +135,7 @@ async function unbindAddress(c: Context<HonoCustomType>): Promise<Response> {
     const { initData, address } = await c.req.json();
     try {
         const userId = await checkTelegramAuth(c, initData);
+        await checkTelegramAllowList(c, userId);
         await unbindTelegramAddress(c, userId, address);
         return c.json({ success: true });
     }
@@ -136,16 +148,8 @@ async function getMail(c: Context<HonoCustomType>): Promise<Response> {
     const { initData, mailId } = await c.req.json();
     const msgs = i18n.getMessagesbyContext(c);
     try {
-        if (await checkIsAdmin(c)) {
-            const result = await c.env.DB.prepare(
-                `SELECT * FROM raw_mails where id = ?`
-            ).bind(mailId).first<RawMailRow>();
-            if (!result) {
-                return c.text("Mail not found", 404);
-            }
-            return c.json(await resolveRawEmailRow(result));
-        }
         const userId = await checkTelegramAuth(c, initData);
+        await checkTelegramAllowList(c, userId);
         const jwtList = await c.env.KV.get<string[]>(`${CONSTANTS.TG_KV_PREFIX}:${userId}`, 'json') || [];
         const { addressList, addressIdMap } = await jwtListToAddressData(c, jwtList, msgs);
         const result = await c.env.DB.prepare(

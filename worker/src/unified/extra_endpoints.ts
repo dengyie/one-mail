@@ -309,7 +309,7 @@ const ALIAS_SELECT = (where: string) => `SELECT account_id, lower(alias_addr) AS
         FROM emails
         WHERE ${where} AND account_id IS NOT NULL AND account_id != ''
           AND alias_addr IS NOT NULL AND alias_addr != ''
-        GROUP BY account_id, lower(alias_addr)
+        GROUP BY account_id, alias_addr COLLATE NOCASE
         ORDER BY total DESC, addr
         LIMIT 500`;
 

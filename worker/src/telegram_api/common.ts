@@ -109,10 +109,12 @@ export const unbindTelegramAddress = async (
 ): Promise<boolean> => {
     const jwtList = await c.env.KV.get<string[]>(`${CONSTANTS.TG_KV_PREFIX}:${userId}`, 'json') || [];
     const newJwtList = [];
+    let removed = false;
     for (const jwt of jwtList) {
         try {
             const payload = await verifyActiveAddressJwt(c, jwt);
             if (payload && payload.address == address) {
+                removed = true;
                 continue;
             }
         } catch (e) {
@@ -121,7 +123,12 @@ export const unbindTelegramAddress = async (
         newJwtList.push(jwt);
     }
     await c.env.KV.put(`${CONSTANTS.TG_KV_PREFIX}:${userId}`, JSON.stringify(newJwtList));
-    await c.env.KV.delete(`${CONSTANTS.TG_KV_PREFIX}:${address}`);
+    if (removed) {
+        const currentOwner = await c.env.KV.get<string>(`${CONSTANTS.TG_KV_PREFIX}:${address}`);
+        if (currentOwner === userId) {
+            await c.env.KV.delete(`${CONSTANTS.TG_KV_PREFIX}:${address}`);
+        }
+    }
     return true;
 }
 

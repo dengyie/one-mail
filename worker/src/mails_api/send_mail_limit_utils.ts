@@ -8,6 +8,7 @@ import {
     lookupSendMailIdempotency,
     releaseSendMailIdempotency,
     reserveSendMailIdempotency,
+    scopeSendMailIdempotencyKey,
     type SendMailIdempotencyReservation,
 } from "./send_mail_idempotency.ts";
 export {
@@ -18,6 +19,7 @@ export {
     lookupSendMailIdempotency,
     releaseSendMailIdempotency,
     reserveSendMailIdempotency,
+    scopeSendMailIdempotencyKey,
 };
 export type { SendMailIdempotencyReservation };
 import i18n from "../i18n/index.ts";

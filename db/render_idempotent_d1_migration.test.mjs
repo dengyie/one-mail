@@ -22,4 +22,11 @@ test('deployment replays do not rewrite emails whose provider cannot be inferred
     db.exec(rendered.stdout);
     assert.equal(db.prepare('SELECT total_changes() AS n').get().n, before);
     assert.equal(db.prepare("SELECT provider FROM emails WHERE id='opaque'").get().provider, null);
+    for (const retired of [
+        'idx_emails_to_order_cursor',
+        'idx_emails_account_folder_order_cursor',
+        'idx_emails_provider_thread',
+    ]) {
+        assert.equal(rendered.stdout.includes(retired), false, `${retired} must not be emitted after 2026-12-08 retirement`);
+    }
 });

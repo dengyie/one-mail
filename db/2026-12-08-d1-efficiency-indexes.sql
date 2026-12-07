@@ -13,6 +13,7 @@ DROP INDEX IF EXISTS idx_emails_to_star_received;
 DROP INDEX IF EXISTS idx_emails_star_received;
 DROP INDEX IF EXISTS idx_emails_account_folder_order_cursor;
 DROP INDEX IF EXISTS idx_emails_provider_thread;
+DROP INDEX IF EXISTS idx_emails_attachments_order_cursor;
 
 DROP INDEX IF EXISTS idx_address_name;
 DROP INDEX IF EXISTS idx_auto_reply_mails_address;
@@ -35,10 +36,6 @@ CREATE INDEX IF NOT EXISTS idx_emails_unpurged_body
 CREATE INDEX IF NOT EXISTS idx_emails_starred_order_cursor
     ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
     WHERE is_starred = 1;
-
-CREATE INDEX IF NOT EXISTS idx_emails_attachments_order_cursor
-    ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
-    WHERE has_attachments = 1;
 
 CREATE INDEX IF NOT EXISTS idx_emails_alias_meta
     ON emails(account_id, alias_addr COLLATE NOCASE)

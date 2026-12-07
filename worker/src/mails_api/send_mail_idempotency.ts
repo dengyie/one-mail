@@ -79,6 +79,12 @@ export const releaseSendMailIdempotency = async (
     ).bind(idempotencyKey).run();
 };
 
+export const scopeSendMailIdempotencyKey = (
+    scope: "user" | "addr" | "admin",
+    principal: string | number,
+    rawKey: string,
+): string => `${scope}:${String(principal).trim().toLowerCase()}:${rawKey}`;
+
 export const hashSendMailRequest = async (value: unknown): Promise<string> => {
     const encoded = new TextEncoder().encode(JSON.stringify(value) ?? "");
     const digest = await crypto.subtle.digest("SHA-256", encoded);

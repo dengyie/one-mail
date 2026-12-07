@@ -21,8 +21,29 @@ export function buildEmailFilters(q: Record<string, string | undefined>): EmailF
     const toAddrClause = (val: string) => {
         const parts = val.split(",").map((s) => s.trim()).filter(Boolean);
         if (!parts.length) return;
-        const placeholders = parts.map(() => "?").join(",");
         const lowered = parts.map((part) => part.toLowerCase());
+        // Keep bounded parameter count well under D1's 100-bind ceiling when
+        // many addresses are passed (while preserving literal IN for small lists).
+        if (parts.length > 25) {
+            const rawJson = JSON.stringify(parts);
+            const lowerJson = JSON.stringify(lowered);
+            clauses.push(`(
+                ${TO_ADDR_NOCASE} IN (SELECT value FROM json_each(?))
+                OR alias_addr COLLATE NOCASE IN (SELECT value FROM json_each(?))
+                OR EXISTS (
+                    SELECT 1 FROM json_each(
+                        CASE WHEN json_valid(recipient_addrs_json)
+                                  AND json_type(recipient_addrs_json) = 'array'
+                             THEN recipient_addrs_json ELSE '[]' END
+                    ) AS recipient
+                    WHERE recipient.type = 'text'
+                      AND lower(recipient.value) IN (SELECT value FROM json_each(?))
+                )
+            )`);
+            params.push(rawJson, rawJson, lowerJson);
+            return;
+        }
+        const placeholders = parts.map(() => "?").join(",");
         clauses.push(`(
             ${TO_ADDR_NOCASE} IN (${placeholders})
             OR alias_addr COLLATE NOCASE IN (${placeholders})

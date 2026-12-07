@@ -11,6 +11,14 @@ import { WebhookSettings } from '../models';
 import type { WebhookMail } from '../models';
 
 export const WEBHOOK_TIMEOUT_MS = 10_000;
+export const ALLOWED_WEBHOOK_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+
+export const isValidWebhookMethod = (raw: unknown): boolean =>
+    raw === undefined || raw === null
+    || (typeof raw === "string" && ALLOWED_WEBHOOK_METHODS.has(raw.trim().toUpperCase()));
+
+export const isValidWebhookBody = (raw: unknown): boolean =>
+    raw === undefined || raw === null || typeof raw === "string";
 
 /**
  * Webhook `headers` is persisted as a free-form string from the settings UI.
@@ -32,9 +40,14 @@ export const isValidWebhookHeaders = (raw: unknown): boolean => {
 export async function sendWebhook(
     settings: WebhookSettings, formatMap: WebhookMail
 ): Promise<{ success: boolean, message?: string }> {
+    const rawBody = typeof settings.body === "string" ? settings.body : "";
+    const method = (typeof settings.method === "string" ? settings.method.trim().toUpperCase() : "POST") || "POST";
+    if (!ALLOWED_WEBHOOK_METHODS.has(method)) {
+        return { success: false, message: `unsupported webhook method: ${method}` };
+    }
     // Single-pass template replacement prevents earlier fields (e.g. subject)
     // containing `${raw}` or `$&` from triggering second-order expansion.
-    const body = settings.body.replace(/\$\{([A-Za-z0-9_]+)\}/g, (match, key) => {
+    const body = rawBody.replace(/\$\{([A-Za-z0-9_]+)\}/g, (match, key) => {
         if (!Object.hasOwn(formatMap, key)) return match;
         return JSON.stringify(formatMap[key as keyof WebhookMail]).replace(/^"(.*)"$/, "$1");
     });
@@ -62,17 +75,24 @@ export async function sendWebhook(
             return { success: false, message: "invalid webhook headers (must be a JSON object)" };
         }
     }
-    const response = await fetch(settings.url, {
-        method: settings.method,
-        headers,
-        body: body,
-        redirect: "manual",
-        // AbortSignal.timeout exists in workerd and Node 18+; guard so an older
-        // runtime degrades to the previous unbounded behaviour instead of throwing.
-        ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-            ? { signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS) }
-            : {}),
-    });
+    let response: Response;
+    try {
+        response = await fetch(settings.url, {
+            method,
+            headers,
+            ...(method === "GET" || method === "HEAD" ? {} : { body }),
+            redirect: "manual",
+            // AbortSignal.timeout exists in workerd and Node 18+; guard so an older
+            // runtime degrades to the previous unbounded behaviour instead of throwing.
+            ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+                ? { signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS) }
+                : {}),
+        });
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn("send webhook fetch failed", { url: settings.url, method, error: message });
+        return { success: false, message: `send webhook error: ${message}` };
+    }
     if (!response.ok) {
         console.warn("send webhook error", { url: settings.url, method: settings.method, status: response.status });
         return { success: false, message: `send webhook error: ${response.status} ${response.statusText}` };

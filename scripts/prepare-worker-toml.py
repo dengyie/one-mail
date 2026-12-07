@@ -12,6 +12,7 @@ import re
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import urlparse
 
 ATTACHMENT_STORAGE_URL = "https://inbox.mangoqwq.com/_one_mail_attachment_storage"
 REQUIRED_BINDINGS = {
@@ -24,7 +25,8 @@ REQUIRED_BINDINGS = {
 
 def transform_wrangler_toml(toml_text: str, template_text: str) -> str:
     """Normalize ATTACHMENT_STORAGE_URL, strip legacy R2 ATTACHMENTS & routes, backfill DO migrations."""
-    text = toml_text
+    text = toml_text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized_template = template_text.replace("\r\n", "\n").replace("\r", "\n")
     if re.search(r"(?m)^ATTACHMENT_STORAGE_URL\s*=", text):
         text = re.sub(
             r"(?m)^ATTACHMENT_STORAGE_URL\s*=\s*.*$",
@@ -62,7 +64,7 @@ def transform_wrangler_toml(toml_text: str, template_text: str) -> str:
     text = text.replace("workers_dev = true", "workers_dev = false")
 
     existing_tags = set(re.findall(r'(?m)^tag\s*=\s*"([^"]+)"', text))
-    template_migrations = re.findall(r"(?ms)^\[\[migrations\]\]\n.*?(?=^\[|\Z)", template_text)
+    template_migrations = re.findall(r"(?ms)^\[\[migrations\]\]\n.*?(?=^\[|\Z)", normalized_template)
     missing_migrations = [
         section
         for section in template_migrations
@@ -94,7 +96,8 @@ def validate_bindings(toml_text: str) -> list[str]:
     if "ATTACHMENTS" in bindings["R2"]:
         errors.append("Legacy ATTACHMENTS R2 binding remains; remove it to use VPS attachment storage.")
     storage_url = config.get("vars", {}).get("ATTACHMENT_STORAGE_URL")
-    if not isinstance(storage_url, str) or not storage_url.startswith("https://") or not storage_url.rstrip("/"):
+    parsed_storage = urlparse(storage_url) if isinstance(storage_url, str) else None
+    if not parsed_storage or parsed_storage.scheme != "https" or not parsed_storage.netloc:
         errors.append("BACKEND_TOML vars.ATTACHMENT_STORAGE_URL must be an HTTPS URL.")
     return errors
 

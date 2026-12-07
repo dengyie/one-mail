@@ -54,17 +54,20 @@ export const isJunkMailByHeaders = (
     const passed = new Set<string>();
     const existing = new Set<string>();
 
-    // Only trust the topmost Authentication-Results header added by the
-    // receiving MTA; lower headers can be forged by the sender.
+    // Only trust the topmost Authentication-Results / Received-SPF header added
+    // by the receiving MTA; lower headers can be forged by the sender.
     let seenAuthResults = false;
+    let seenReceivedSpf = false;
     for (const header of headers) {
         const key = header["key"]?.toLowerCase();
         const value = header["value"];
         if (!key || !value) continue;
 
         if (key === "received-spf") {
+            if (seenAuthResults || seenReceivedSpf) continue;
             const result = value.match(/^[ \t]*([a-z][a-z0-9_-]*)/i)?.[1]?.toLowerCase();
             if (!result || !receivedSpfResults.has(result)) continue;
+            seenReceivedSpf = true;
             trackAuthenticationResult("spf", result, existing, passed);
             continue;
         }

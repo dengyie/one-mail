@@ -57,9 +57,6 @@ export const PROVIDER_IDENTITY_INDEX_STATEMENTS = [
     `CREATE INDEX IF NOT EXISTS idx_emails_starred_order_cursor
         ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
         WHERE is_starred = 1`,
-    `CREATE INDEX IF NOT EXISTS idx_emails_attachments_order_cursor
-        ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
-        WHERE has_attachments = 1`,
     `CREATE INDEX IF NOT EXISTS idx_emails_alias_meta
         ON emails(account_id, alias_addr COLLATE NOCASE)
         WHERE alias_addr IS NOT NULL AND alias_addr != ''`,

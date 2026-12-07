@@ -2,6 +2,7 @@ import { Context } from 'hono'
 
 import { CONSTANTS } from '../constants.ts'
 import { getJsonSetting, getIntValue, getSplitStringListValue, checkIsAdmin } from '../utils.ts'
+import { isAdminLockedOut, recordAdminFailure } from '../unified/admin_lockout.ts'
 
 const ensureDefaultSendBalance = async (
     c: Context<HonoCustomType>,
@@ -44,16 +45,35 @@ export const getSendBalanceState = async (
     needCheckBalance: boolean,
     balance: number | null
 }> => {
-    const user_role = c.get("userRolePayload");
+    const sessionUserId = c.get("userPayload")?.user_id;
+    let user_role: unknown;
+    if (typeof sessionUserId === "number") {
+        user_role = await c.env.DB.prepare(
+            `SELECT role_text FROM user_roles where user_id = ?`,
+        ).bind(sessionUserId).first<string | null>("role_text") ?? undefined;
+    } else {
+        user_role = c.get("userRolePayload");
+    }
     const no_limit_roles = getSplitStringListValue(c.env.NO_LIMIT_SEND_ROLE);
     const is_no_limit_send_balance = typeof user_role === "string"
         && no_limit_roles.includes(user_role);
     const noLimitSendAddressList = is_no_limit_send_balance ?
         [] : await getJsonSetting(c, CONSTANTS.NO_LIMIT_SEND_ADDRESS_LIST_KEY) || [];
     const isNoLimitSendAddress = !!noLimitSendAddressList?.includes(address);
+    const hasAdminHeader = Boolean(c.req?.raw?.headers?.get("x-admin-auth"));
+    let headerAdminOk = false;
+    if (hasAdminHeader) {
+        const locked = c.env?.KV ? await isAdminLockedOut(c) : false;
+        if (!locked) {
+            headerAdminOk = await checkIsAdmin(c);
+            if (!headerAdminOk && c.env?.KV) {
+                await recordAdminFailure(c);
+            }
+        }
+    }
     const isAdminRequest = Boolean(
         options?.isAdmin
-        || await checkIsAdmin(c)
+        || headerAdminOk
         || (typeof user_role === "string" && Boolean(c.env.ADMIN_USER_ROLE) && c.env.ADMIN_USER_ROLE === user_role)
     );
     const isNoLimitSender = is_no_limit_send_balance || isNoLimitSendAddress || isAdminRequest;

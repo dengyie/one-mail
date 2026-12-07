@@ -84,8 +84,9 @@ test("DELETE/清理路径对混合大小写行保持 NOCASE 容错（源码契�
   assert.ok(addressApi.includes("DELETE FROM raw_mails WHERE address COLLATE NOCASE IN"), "address_api delete/clearInbox");
   // mails_unknow 清理不得误删「address 行存在但大小写不同」的原始邮件（数据丢失）
   assert.ok(common.includes("WHERE address COLLATE NOCASE NOT IN (SELECT name FROM address)"), "cleanMails mails_unknow");
-  // emptyAddress 判空必须大小写不敏感，否则只剩混合大小写原始邮件的地址行被误删
-  assert.ok(common.includes("name COLLATE NOCASE NOT IN (SELECT DISTINCT address FROM raw_mails"), "cleanMails emptyAddress");
+  // emptyAddress 判空必须大小写不敏感且兼顾 unified emails，否则只剩混合大小写原始邮件或保留邮件的地址行被误删
+  assert.ok(common.includes("rm.address COLLATE NOCASE = address.name"), "cleanMails emptyAddress checks raw_mails");
+  assert.ok(common.includes("e.to_addr COLLATE NOCASE = address.name"), "cleanMails emptyAddress checks emails");
   // admin 未知邮件列表同语义
   assert.ok(adminMail.includes("address COLLATE NOCASE NOT IN (select name from address)"), "getUnknowMails");
   // 入口守卫：历史混合大小写 address.name 不应误拒收信

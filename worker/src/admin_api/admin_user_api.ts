@@ -11,6 +11,7 @@ import { hashPasswordForStorage } from "../core/password.ts";
 import { resolveAuditActor, resolveAuditIp, writeAudit } from "../core/audit_log.ts";
 import { DEFAULT_MAX_ADDRESS_COUNT, HARD_MAX_UNIFIED_PAGE_SIZE } from "../quota.ts";
 import { hasRemoteShards, loadShardMap, purgeShardAccounts } from "../unified/federation.ts";
+import { ensureAccountLifecycleTable, lifecycleUpsert } from "../unified/account_lifecycle_schema.ts";
 
 export default {
     getSetting: async (c: Context<HonoCustomType>) => {
@@ -124,11 +125,22 @@ export default {
         // Thin-shard: purge remote emails first, then local metadata (spec §8).
         try {
             const map = await loadShardMap(c.env);
+            const { results: accounts } = await c.env.DB.prepare(
+                `SELECT id, username FROM user_mail_accounts WHERE user_id = ?`,
+            ).bind(user_id).all<{ id: string; username: string }>();
+            const accountRows = accounts || [];
+            await ensureAccountLifecycleTable(c.env.DB);
+            const deletingAt = Date.now();
+            if (accountRows.length) {
+                await c.env.DB.batch([
+                    ...accountRows.map((acc) => lifecycleUpsert(c.env.DB, {
+                        accountId: acc.id, userId: existing.id, username: acc.username, state: "deleting", now: deletingAt,
+                    })),
+                    c.env.DB.prepare(`UPDATE user_mail_accounts SET enabled = 0 WHERE user_id = ?`).bind(user_id),
+                ]);
+            }
             if (hasRemoteShards(map)) {
-                const { results: accounts } = await c.env.DB.prepare(
-                    `SELECT id FROM user_mail_accounts WHERE user_id = ?`,
-                ).bind(user_id).all<{ id: string }>();
-                const ids = (accounts || []).map((row) => row.id);
+                const ids = accountRows.map((row) => row.id);
                 if (ids.length && !(await purgeShardAccounts(map, ids))) {
                     return c.text(msgs.FailedDeleteUserMsg, 500);
                 }
@@ -136,6 +148,18 @@ export default {
             const results = await c.env.DB.batch([
                 c.env.DB.prepare(
                     `DELETE FROM user_passkeys WHERE user_id = ?`
+                ).bind(user_id),
+                c.env.DB.prepare(
+                    `DELETE FROM mail_mutation_jobs
+                      WHERE account_id IN (SELECT id FROM user_mail_accounts WHERE user_id = ?)`
+                ).bind(user_id),
+                c.env.DB.prepare(
+                    `DELETE FROM outbound_mail_jobs
+                      WHERE account_id IN (SELECT id FROM user_mail_accounts WHERE user_id = ?)`
+                ).bind(user_id),
+                c.env.DB.prepare(
+                    `DELETE FROM mail_account_folders
+                      WHERE mail_account_id IN (SELECT id FROM user_mail_accounts WHERE user_id = ?)`
                 ).bind(user_id),
                 // Imported mail is scoped by to_addr at read time. Remove it before
                 // dropping the account rows so a later user cannot reclaim the same
@@ -161,6 +185,14 @@ export default {
             ]);
             if (!results.every((result) => result.success)) {
                 return c.text(msgs.FailedDeleteUserMsg, 500);
+            }
+            if (accountRows.length) {
+                const purgedAt = Date.now();
+                await c.env.DB.batch(
+                    accountRows.map((acc) => lifecycleUpsert(c.env.DB, {
+                        accountId: acc.id, userId: existing.id, username: acc.username, state: "purged", now: purgedAt,
+                    })),
+                );
             }
         } catch (error) {
             console.error("[admin-delete-user] transaction failed:", error);

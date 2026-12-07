@@ -17,13 +17,19 @@ export async function ensureAttachmentGcStorageKeySchema(db: D1Database, tableEx
         await db.prepare("ALTER TABLE attachment_gc RENAME COLUMN r2_key TO storage_key").run();
     } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
-        // "no such column: storage_key" happens when the delete trigger already
-        // references the new name while the table still has r2_key (trigger
-        // creation does not validate column references in D1). That state is
-        // exactly what this rename repairs, so it must be retried, not
-        // rethrown — otherwise initialize can never converge (2026-11-20
-        // shard1 incident: every /shard/schema/initialize 500'd on this path).
-        if (!/no such table:\s*attachment_gc|no such column:?\s*"?(r2_key|storage_key)"?/i.test(message)) throw cause;
+        if (/no such column:?\s*"?storage_key"?/i.test(message)) {
+            await db.prepare("DROP TRIGGER IF EXISTS trg_emails_attachment_gc_after_delete").run();
+            await db.prepare(`DROP TRIGGER IF EXISTS ${ATTACHMENT_DELETE_GC_TRIGGER_NAME}`).run();
+            try {
+                await db.prepare("ALTER TABLE attachment_gc RENAME COLUMN r2_key TO storage_key").run();
+                return;
+            } catch (retryCause) {
+                const retryMsg = retryCause instanceof Error ? retryCause.message : String(retryCause);
+                if (!/no such table:\s*attachment_gc|no such column:?\s*"?r2_key"?/i.test(retryMsg)) throw retryCause;
+                return;
+            }
+        }
+        if (!/no such table:\s*attachment_gc|no such column:?\s*"?r2_key"?/i.test(message)) throw cause;
     }
 }
 

@@ -135,10 +135,12 @@ export const federatedListEmails = async (
 
     let unavailable: string[] = [];
     const staleShards: string[] = [];
+    let countDisabled = false;
     if (!skipRemoteForFilter(input.rest)) {
         const owned = await listOwnedAccountIds(c);
         const pageSize = Math.min(100, fetchLimit);
         const plan = await planListShards(c.env, scopedTargets(map, input.rest, owned), input.rest, pageSize, Date.now(), limits.signal);
+        countDisabled = plan.countDisabled.size > 0;
         const remote = await remoteListPages(plan.live, input, local.results, fetchLimit, limits, plan.countDisabled);
         pages.push(...remote.pages);
         counts.push(...remote.counts);
@@ -165,12 +167,13 @@ export const federatedListEmails = async (
     }
 
     const incomplete = degraded.length > 0 || staleShards.length > 0;
+    const countIncomplete = incomplete || countDisabled;
     const pageCount = (): number | null => {
         if (!input.withCount) return null;
         const paged = Boolean(input.cursor) || (input.offset !== undefined && input.offset > 0);
         return paged ? null : mergeCounts(counts) ?? 0;
     };
-    const count = incomplete ? null : pageCount();
+    const count = countIncomplete ? null : pageCount();
 
     const body: Record<string, unknown> = { results: page, count, incomplete, unavailable_mailbox_ids: unavailable };
     if (input.offset === undefined) {

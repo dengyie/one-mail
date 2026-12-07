@@ -5,33 +5,26 @@ import { buildEmailFilters, type EmailFilter } from "./unified_query.ts";
 /**
  * 普通用户的统一邮箱租户边界。
  *
- * 外部邮箱必须通过稳定 account_id 归属到 user_mail_accounts.user_id；
- * Cloudflare Email Routing 本站邮件继续通过 users_address/address 归属。
- *
- * 这里故意使用 IN(subquery) 而不是 correlated EXISTS：配合现有
- * idx_user_mail_accounts_user / idx_emails_account / idx_users_address_user_id /
- * idx_emails_to_addr，SQLite/D1 可以做 multi-index OR，避免先扫描整张 emails。
- *
- * 重要：不按 user_mail_accounts.enabled 过滤。enabled 只控制同步，用户暂停同步后
- * 仍应能读取自己的历史邮件。删除账号时现有删除流程会连同 emails 一起清理。
- *
- * 外部占位 address(source_meta='external') 不能走本站地址分支，避免重新退化成
- * “to_addr 相同就属于同一租户”的旧模型。
+ * SQLite/D1 不支持对 `col IN (SELECT ...) OR ...` 做 multi-index OR 规划，
+ * 必须拆成两个独立已索引分支的 UNION（再经 emails.id PRIMARY KEY 回表），
+ * 使普通用户的列表、计数、meta、verifcodes 全部走 account_id / to_addr 索引，
+ * 避免跨租户全表扫描。
  */
-const USER_OWNERSHIP_WHERE = `(
-    emails.account_id IN (
+const USER_OWNERSHIP_WHERE = `emails.id IN (
+    SELECT e_ext.id FROM emails e_ext
+    WHERE e_ext.account_id IN (
         SELECT uma.id FROM user_mail_accounts uma
         WHERE uma.user_id = ?
     )
-    OR (
-        emails.source = 'cf_routing'
-        AND emails.to_addr COLLATE NOCASE IN (
-            SELECT a.name FROM users_address ua
-            JOIN address a ON a.id = ua.address_id
-            WHERE ua.user_id = ?
-              AND (a.source_meta IS NULL OR a.source_meta != 'external')
-        )
-    )
+    UNION
+    SELECT e_nat.id FROM emails e_nat
+    WHERE e_nat.source = 'cf_routing'
+      AND e_nat.to_addr COLLATE NOCASE IN (
+          SELECT a.name FROM users_address ua
+          JOIN address a ON a.id = ua.address_id
+          WHERE ua.user_id = ?
+            AND (a.source_meta IS NULL OR a.source_meta != 'external')
+      )
 )`;
 
 /**

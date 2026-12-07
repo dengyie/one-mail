@@ -1,7 +1,13 @@
 /**
  * Shared barrel re-exporting domain core utilities cleanly split across focused modules.
  */
-export { sendWebhook, isValidWebhookHeaders, WEBHOOK_TIMEOUT_MS } from './webhook/sender';
+export {
+    sendWebhook,
+    isValidWebhookHeaders,
+    isValidWebhookMethod,
+    isValidWebhookBody,
+    WEBHOOK_TIMEOUT_MS,
+} from './webhook/sender';
 export {
     isSendMailEnabled,
     isSendMailBindingEnabled,

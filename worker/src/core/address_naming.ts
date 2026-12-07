@@ -146,7 +146,10 @@ export const checkNameBlockList = async (
     } catch (error) {
         console.error(error);
     }
-    if (blockList.some((item) => name.includes(item))) {
+    const activeBlockWords = blockList
+        .map((item) => (typeof item === "string" ? item.trim() : ""))
+        .filter(Boolean);
+    if (activeBlockWords.some((item) => name.includes(item))) {
         throw new Error(`Name[${name}]is blocked`);
     }
 };

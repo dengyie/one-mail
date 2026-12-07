@@ -238,7 +238,6 @@ CREATE TABLE IF NOT EXISTS attachment_gc (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_attachment_gc_updated ON attachment_gc(updated_at, storage_key);
 
 CREATE TABLE IF NOT EXISTS gmail_reroute_idempotency (
     idempotency_key TEXT PRIMARY KEY,

@@ -40,24 +40,35 @@ const makeContext = ({ auth, apiKey, addressAuth, accountOwners = {}, nativeAddr
   },
 });
 
-test("non-admin query uses indexed account/address ownership sets", async () => {
+test("non-admin query uses indexed account/address UNION ownership sets", async () => {
   const c = makeContext({ auth: userAuth(42) });
   const filter = await resolveScopedEmailFilter(c, { source: "imap_gmail", unread: "1" });
 
   assert.match(filter.where, /source = \?/);
-  assert.match(filter.where, /emails\.account_id IN/);
+  assert.match(filter.where, /emails\.id IN \(/);
+  assert.match(filter.where, /WHERE e_ext\.account_id IN/);
   assert.match(filter.where, /SELECT uma\.id FROM user_mail_accounts uma/);
   assert.match(filter.where, /uma\.user_id = \?/);
-  assert.match(filter.where, /emails\.source = 'cf_routing'/);
-  assert.match(filter.where, /emails\.to_addr COLLATE NOCASE IN/);
+  assert.match(filter.where, /WHERE e_nat\.source = 'cf_routing'/);
+  assert.match(filter.where, /AND e_nat\.to_addr COLLATE NOCASE IN/);
   assert.match(filter.where, /SELECT a\.name FROM users_address ua/);
   assert.match(filter.where, /source_meta != 'external'/);
   assert.doesNotMatch(filter.where, /enabled\s*=\s*1/);
   // Regression: the list scope must not become correlated against each email row,
   // otherwise D1/SQLite falls back to scanning emails instead of using account/to_addr indexes.
-  assert.doesNotMatch(filter.where, /uma\.id\s*=\s*emails\.account_id/);
-  assert.doesNotMatch(filter.where, /a\.name\s*=\s*emails\.to_addr/);
+  assert.doesNotMatch(filter.where, /uma\.id\s*=\s*e_ext\.account_id/);
+  assert.doesNotMatch(filter.where, /a\.name\s*=\s*e_nat\.to_addr/);
   assert.deepEqual(filter.params, ["imap_gmail", 42, 42]);
+
+  // Verify with real SQLite EXPLAIN QUERY PLAN that no full SCAN TABLE emails occurs.
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../../../db/schema.sql", import.meta.url), "utf8"));
+  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT count(*) FROM emails WHERE ${filter.where}`).all(...filter.params);
+  const details = plan.map((r) => r.detail);
+  assert.equal(details.some((d) => /\bSCAN emails\b/.test(d)), false, `unexpected full table scan: ${details.join(" | ")}`);
+  db.close();
 });
 
 test("admin user keeps business filters without tenant ownership predicate", async () => {

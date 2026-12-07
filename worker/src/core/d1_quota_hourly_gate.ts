@@ -50,6 +50,9 @@ type HourlyReservation = {
 let hourly: HourlyReservation | null = null;
 let hourlyCoordinatorDownUntil = 0;
 let pendingReserve: { hourKey: string; promise: Promise<void> } | null = null;
+let activeReads = 0;
+let requestScopeDepth = 0;
+let hourlyAdjustChain: Promise<void> = Promise.resolve();
 let clock: QuotaClock = { now: () => Date.now() };
 
 export type HourlyGateSnapshot = {
@@ -70,14 +73,101 @@ const rollHourlyIfNeeded = (): HourlyReservation => {
     return hourly;
 };
 
+export const beginHourlyReadScope = (): void => {
+    requestScopeDepth += 1;
+};
+
+export const runWithHourlyReadGate = async <T>(
+    env: Bindings | undefined,
+    gated: boolean,
+    fn: () => Promise<T>,
+    recordFn: (result: T) => Promise<void>,
+): Promise<T> => {
+    const track = Boolean(env && gated);
+    if (track && env) {
+        await acquireHourlyReadAllowance(env);
+        activeReads += 1;
+    }
+    let result: T;
+    let succeeded = false;
+    try {
+        result = await fn();
+        succeeded = true;
+    } finally {
+        if (track) {
+            activeReads = Math.max(0, activeReads - 1);
+            if (!succeeded && env) await flushIdleHourlySlop(env);
+        }
+    }
+    await recordFn(result);
+    if (track && env) await flushIdleHourlySlop(env);
+    return result;
+};
+
+const enqueueHourlyAdjust = (fn: () => Promise<void>): Promise<void> => {
+    const next = hourlyAdjustChain.catch(() => undefined).then(fn);
+    hourlyAdjustChain = next;
+    return next;
+};
+
+const releaseSlopToCoordinator = async (
+    env: Bindings,
+    bucket: HourlyReservation,
+    slop: number,
+): Promise<void> => {
+    if (slop <= 0 || clock.now() < hourlyCoordinatorDownUntil) return;
+    bucket.reserved = Math.max(bucket.used, bucket.reserved - slop);
+    try {
+        await coordinatorReserve(env, bucket.hourKey, -slop);
+    } catch (cause) {
+        if (!(cause instanceof QuotaTelemetryError)) throw cause;
+        if (cause.status === 400 && utcHourKeyOf(clock.now()) !== bucket.hourKey) {
+            return;
+        }
+        if (hourly === bucket && utcHourKeyOf(clock.now()) === bucket.hourKey) {
+            bucket.reserved = checkedSum(bucket.reserved, slop);
+        }
+        hourlyCoordinatorDownUntil = clock.now() + 60_000;
+        flagQuotaIssue("COORDINATOR_UNAVAILABLE");
+    }
+};
+
+export const flushIdleHourlySlop = async (env: Bindings | undefined): Promise<void> => {
+    if (!env || activeReads > 0 || requestScopeDepth > 0) return;
+    const targetHour = utcHourKeyOf(clock.now());
+    await enqueueHourlyAdjust(async () => {
+        if (!hourly || hourly.hourKey !== targetHour) return;
+        if (activeReads > 0 || requestScopeDepth > 0) return;
+        const held = hourly.reserved - hourly.used;
+        if (held > 0) {
+            await releaseSlopToCoordinator(env, hourly, Math.min(held, D1_ROWS_READ_HOURLY_LIMIT));
+        }
+    });
+};
+
+export const endHourlyReadScope = async (
+    env: Bindings,
+    waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<void> => {
+    requestScopeDepth = Math.max(0, requestScopeDepth - 1);
+    if (requestScopeDepth > 0 || activeReads > 0) return;
+    if (!hourly || hourly.reserved <= hourly.used) return;
+    const task = flushIdleHourlySlop(env);
+    if (waitUntil) {
+        waitUntil(task);
+        return;
+    }
+    await task;
+};
+
 /**
  * Charge executed rows against the current hour (called from recordD1Quota).
- * The local reservation slop the query did not actually consume is released
- * back to the coordinator, so transport-failure retries and tiny lookups
- * cannot phantom-drain the hourly ledger (2026-11-19 incident).
+ * Unused local reservation slop is retained while concurrent reads or an
+ * active request scope remain open, and serialized onto the coordinator once
+ * idle so concurrent completions cannot double-release shared DO budget.
  */
 export const recordHourlyUsage = async (env: Bindings | undefined, rowsRead: number): Promise<void> => {
-    if (rowsRead === 0) return;
+    if (rowsRead === 0 && (activeReads > 0 || requestScopeDepth > 0)) return;
     const bucket = rollHourlyIfNeeded();
     if (rowsRead > 0) {
         try {
@@ -89,39 +179,35 @@ export const recordHourlyUsage = async (env: Bindings | undefined, rowsRead: num
         }
     }
     if (!env) return;
-    const held = bucket.reserved - bucket.used;
-    if (held === 0) return;
-    if (clock.now() < hourlyCoordinatorDownUntil) return;
-    if (held < 0) {
-        if (bucket.exhausted) return;
-        const overage = Math.min(-held, rowsRead < 0 ? 0 : D1_ROWS_READ_HOURLY_LIMIT);
-        if (overage <= 0) return;
-        try {
-            const ack = await coordinatorReserve(env, bucket.hourKey, overage);
-            if (ack) {
-                bucket.reserved = checkedSum(bucket.reserved, ack.granted);
-                if (ack.remaining === 0) bucket.exhausted = true;
+    const targetHourKey = bucket.hourKey;
+    await enqueueHourlyAdjust(async () => {
+        const current = hourly;
+        if (!current || current.hourKey !== targetHourKey) return;
+        const held = current.reserved - current.used;
+        if (held === 0) return;
+        if (clock.now() < hourlyCoordinatorDownUntil) return;
+        if (held < 0) {
+            if (current.exhausted) return;
+            const overage = Math.min(-held, rowsRead < 0 ? 0 : D1_ROWS_READ_HOURLY_LIMIT);
+            if (overage <= 0) return;
+            try {
+                const ack = await coordinatorReserve(env, current.hourKey, overage);
+                if (ack) {
+                    current.reserved = checkedSum(current.reserved, ack.granted);
+                    if (ack.remaining === 0) current.exhausted = true;
+                }
+            } catch (cause) {
+                if (!(cause instanceof QuotaTelemetryError)) throw cause;
+                if (cause.status === 400 && utcHourKeyOf(clock.now()) !== current.hourKey) return;
+                hourlyCoordinatorDownUntil = clock.now() + 60_000;
+                flagQuotaIssue("COORDINATOR_UNAVAILABLE");
             }
-        } catch (cause) {
-            if (!(cause instanceof QuotaTelemetryError)) throw cause;
-            hourlyCoordinatorDownUntil = clock.now() + 60_000;
-            flagQuotaIssue("COORDINATOR_UNAVAILABLE");
+            return;
         }
-        return;
-    }
-    const slop = Math.min(held, rowsRead < 0 ? -rowsRead : D1_ROWS_READ_HOURLY_LIMIT);
-    try {
-        const ack = await coordinatorReserve(env, bucket.hourKey, -slop);
-        bucket.reserved = ack
-            ? Math.max(bucket.used, bucket.reserved + ack.granted)
-            : Math.max(bucket.used, bucket.reserved - slop);
-    } catch (cause) {
-        if (!(cause instanceof QuotaTelemetryError)) throw cause;
-        // Release failures only cost future capacity, never correctness: the
-        // local reservation still gates admissions. Surface and move on.
-        hourlyCoordinatorDownUntil = clock.now() + 60_000;
-        flagQuotaIssue("COORDINATOR_UNAVAILABLE");
-    }
+        if (activeReads > 0 || requestScopeDepth > 0) return;
+        const slop = Math.min(held, rowsRead < 0 ? -rowsRead : D1_ROWS_READ_HOURLY_LIMIT);
+        await releaseSlopToCoordinator(env, current, slop);
+    });
 };
 
 const coordinatorReserve = async (
@@ -259,5 +345,8 @@ export const resetHourlyGateForTests = (nextClock?: QuotaClock): void => {
     hourly = null;
     hourlyCoordinatorDownUntil = 0;
     pendingReserve = null;
+    activeReads = 0;
+    requestScopeDepth = 0;
+    hourlyAdjustChain = Promise.resolve();
     if (nextClock) clock = nextClock;
 };

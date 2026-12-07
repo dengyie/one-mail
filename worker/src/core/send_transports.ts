@@ -3,7 +3,18 @@ import { createMimeMessage } from 'mimetext';
 import { Resend } from 'resend';
 import { WorkerMailer } from 'worker-mailer';
 import type { WorkerMailerOptions } from 'worker-mailer';
-import { threadingHeaders } from './send_guard';
+import { threadingHeaders, singleHeaderValue } from './send_guard';
+
+const sanitizeDisplayName = (raw: unknown): string => {
+    const clean = singleHeaderValue(raw);
+    if (!clean) return '';
+    return clean.replace(/["<>\\,\r\n\0]/g, ' ').replace(/\s+/g, ' ').trim();
+};
+
+const formatDisplayAddress = (name: unknown, email: string): string => {
+    const cleanName = sanitizeDisplayName(name);
+    return cleanName ? `${cleanName} <${email}>` : email;
+};
 
 export type SendMailBody = {
     from_name: string;
@@ -30,9 +41,11 @@ export const sendMailToVerifyAddress = async (
         content,
         is_html,
     } = reqJson;
+    const cleanFrom = sanitizeDisplayName(from_name);
+    const cleanTo = sanitizeDisplayName(to_name);
     const msg = createMimeMessage();
-    msg.setSender(from_name ? { name: from_name, addr: address } : address);
-    msg.setRecipient(to_name ? { name: to_name, addr: to_mail } : to_mail);
+    msg.setSender(cleanFrom ? { name: cleanFrom, addr: address } : address);
+    msg.setRecipient(cleanTo ? { name: cleanTo, addr: to_mail } : to_mail);
     msg.setSubject(subject);
     for (const [name, value] of Object.entries(threadingHeaders(reqJson))) {
         msg.setHeader(name, value);
@@ -59,10 +72,11 @@ export const sendMailByBinding = async (
         content,
         is_html,
     } = reqJson;
+    const cleanFrom = sanitizeDisplayName(from_name);
     const headers = threadingHeaders(reqJson);
     await c.env.SEND_MAIL.send({
-        from: from_name ? { email: address, name: from_name } : address,
-        to: to_name ? [`${to_name} <${to_mail}>`] : [to_mail],
+        from: cleanFrom ? { email: address, name: cleanFrom } : address,
+        to: [formatDisplayAddress(to_name, to_mail)],
         subject,
         ...(is_html ? { html: content } : { text: content }),
         ...(Object.keys(headers).length > 0 ? { headers } : {}),
@@ -77,8 +91,8 @@ export const sendMailByResend = async (
     const resend = new Resend(token);
     const headers = threadingHeaders(reqJson);
     const { data, error } = await resend.emails.send({
-        from: reqJson.from_name ? `${reqJson.from_name} <${address}>` : address,
-        to: reqJson.to_name ? `${reqJson.to_name} <${reqJson.to_mail}>` : reqJson.to_mail,
+        from: formatDisplayAddress(reqJson.from_name, address),
+        to: formatDisplayAddress(reqJson.to_name, reqJson.to_mail),
         subject: reqJson.subject,
         ...(reqJson.is_html ? { html: reqJson.content } : { text: reqJson.content }),
         ...(Object.keys(headers).length > 0 ? { headers } : {}),
@@ -99,11 +113,11 @@ export const sendMailBySmtp = async (
     const headers = threadingHeaders(reqJson);
     await WorkerMailer.send(smtpOptions, {
         from: {
-            name: reqJson.from_name,
+            name: sanitizeDisplayName(reqJson.from_name),
             email: address,
         },
         to: {
-            name: reqJson.to_name,
+            name: sanitizeDisplayName(reqJson.to_name),
             email: reqJson.to_mail,
         },
         subject: reqJson.subject,

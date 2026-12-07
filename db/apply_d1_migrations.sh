@@ -210,13 +210,14 @@ drop_set = {
     "idx_emails_account", "idx_emails_to_addr", "idx_emails_to_order_cursor",
     "idx_emails_to_read_received", "idx_emails_to_star_received", "idx_emails_star_received",
     "idx_emails_account_folder_order_cursor", "idx_emails_provider_thread",
+    "idx_emails_attachments_order_cursor",
     "idx_address_name", "idx_auto_reply_mails_address", "idx_address_sender_address",
     "idx_users_user_email", "idx_users_address_address_id", "idx_user_roles_user_id",
     "idx_sendbox_address", "idx_user_passkeys_user_id",
 }
 want_set = {
     "idx_mail_account_folders_spam", "idx_emails_unpurged_body",
-    "idx_emails_starred_order_cursor", "idx_emails_attachments_order_cursor",
+    "idx_emails_starred_order_cursor",
     "idx_emails_alias_meta", "idx_backup_runs_status_finished",
     "idx_mail_mutation_jobs_terminal", "idx_outbound_mail_jobs_terminal",
 }

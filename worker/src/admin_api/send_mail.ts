@@ -2,7 +2,7 @@ import { Context } from "hono";
 import { isSendMailBindingEnabled } from "../common";
 import i18n from "../i18n";
 import { enqueueExternalSend, resolveGmailReplyTarget, saveSendbox, saveSendboxIfMissing, sendMail } from "../mails_api/send_mail_api";
-import { reserveSendMailLimit, type SendMailLimitReservation, hashSendMailRequest, SendMailDeliveryUnknownError, SendMailIdempotencyConflictError, listUnknownSendMailReservations, countUnknownSendMailReservations, resolveUnknownSendMailReservation, refundResolvedSendMailBalance } from "../mails_api/send_mail_limit_utils";
+import { reserveSendMailLimit, type SendMailLimitReservation, hashSendMailRequest, scopeSendMailIdempotencyKey, SendMailDeliveryUnknownError, SendMailIdempotencyConflictError, listUnknownSendMailReservations, countUnknownSendMailReservations, resolveUnknownSendMailReservation, refundResolvedSendMailBalance } from "../mails_api/send_mail_limit_utils";
 import { MAX_REPLY_TO_EMAIL_ID } from "../core/outbound_mail";
 import { getMailDomain } from "../utils";
 
@@ -92,7 +92,8 @@ export const sendMailByBindingAdmin = async (c: Context<HonoCustomType>) => {
     let sendMailLimitReservation: SendMailLimitReservation | null = null;
     let providerDispatchStarted = false;
     try {
-        const idempotencyKey = c.req.raw.headers.get("x-idempotency-key") ?? undefined;
+        const rawIdempotencyKey = c.req.raw.headers.get("x-idempotency-key") ?? undefined;
+        const idempotencyKey = rawIdempotencyKey ? scopeSendMailIdempotencyKey("admin", "global", rawIdempotencyKey) : undefined;
         const requestHash = idempotencyKey ? await hashSendMailRequest({ from, to, subject, html, text, cc, bcc, replyTo, attachments, headers }) : undefined;
         sendMailLimitReservation = await reserveSendMailLimit(c, { idempotencyKey, requestHash });
         if (sendMailLimitReservation?.replay === "sent") {

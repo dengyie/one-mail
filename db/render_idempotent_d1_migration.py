@@ -65,6 +65,16 @@ def parse_remote_columns(payload: Any) -> set[str]:
     raise ValueError("remote D1 schema query did not return PRAGMA table_info rows")
 
 
+# Indexes originally created by 2026-09-12-provider-message-identity.sql that
+# were intentionally retired by 2026-12-08-d1-efficiency-indexes.sql. Do not
+# re-create them on every incremental deploy before Step 10 drops them again.
+RETIRED_PROVIDER_INDEXES = (
+    "idx_emails_to_order_cursor",
+    "idx_emails_account_folder_order_cursor",
+    "idx_emails_provider_thread",
+)
+
+
 def render_migration(migration_sql: str, existing_columns: set[str]) -> str:
     alters = list(ALTER_RE.finditer(migration_sql))
     if not alters:
@@ -84,8 +94,16 @@ def render_migration(migration_sql: str, existing_columns: set[str]) -> str:
 
     # Remove every canonical ADD COLUMN from the body. Only emit the three
     # full-table-scan UPDATE backfills when at least one column was missing
-    # (otherwise every deploy rescans the entire emails table).
+    # (otherwise every deploy rescans the entire emails table). Also omit
+    # superseded indexes retired in 2026-12-08 so incremental deploys never
+    # rebuild and drop them in a loop.
     body = ALTER_RE.sub("", migration_sql).lstrip()
+    for retired in RETIRED_PROVIDER_INDEXES:
+        body = re.sub(
+            rf"(?ms)^\s*CREATE\s+INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?{re.escape(retired)}\b.*?;[ \t]*\n?",
+            "",
+            body,
+        )
     if not missing:
         body = re.sub(r"(?ms)^\s*UPDATE\s+emails\b.*?;[ \t]*\n?", "", body).lstrip()
     rendered = "\n".join(missing)

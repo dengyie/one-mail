@@ -1,7 +1,13 @@
 import { Context } from "hono";
 
 import i18n from "../i18n";
-import { checkRegistrationRateLimit, getMaxMailAccountCount } from "../utils";
+import {
+    checkRegistrationRateLimit,
+    getDomains,
+    getMailDomain,
+    getMaxMailAccountCount,
+    includesDomain,
+} from "../utils";
 import { commonGetUserRole } from "../common";
 import { encryptCredCtx as encryptCred } from "./cred_crypto";
 import { unsupportedMailAccountAction } from "../unified/mail_account_actions";
@@ -50,7 +56,7 @@ const ensureExternalBinding = async (c: Context<HonoCustomType>, userId: number,
     let bindingCreated = false;
     try {
         const existingAddress = await c.env.DB.prepare(
-            "SELECT id, source_meta FROM address WHERE name = ?"
+            "SELECT id, source_meta FROM address WHERE name COLLATE NOCASE = ?"
         ).bind(username).first<{ id: number; source_meta: string | null }>();
         if (existingAddress && existingAddress.source_meta !== "external") {
             throw new ExternalBindingConflictError(msgs.AddressAlreadyExistsMsg);
@@ -63,7 +69,7 @@ const ensureExternalBinding = async (c: Context<HonoCustomType>, userId: number,
             "INSERT OR IGNORE INTO address(name, source_meta) VALUES(?, 'external')"
         ).bind(username).run();
         const addressRow = await c.env.DB.prepare(
-            "SELECT id, source_meta FROM address WHERE name = ?"
+            "SELECT id, source_meta FROM address WHERE name COLLATE NOCASE = ?"
         ).bind(username).first<{ id: number; source_meta: string | null }>();
         if (!addressRow) throw new Error(msgs.FailedCreateAddressMsg);
         if (addressRow.source_meta !== "external") {
@@ -150,7 +156,10 @@ const executeCreateAccount = async (c: Context<HonoCustomType>, body: Record<str
     const requestedSmtpPort = parseOptionalPort(body.smtp_port);
     const smtpHost = requestedSmtpHost ?? null;
     const smtpPort = requestedSmtpPort ?? (smtpHost ? 465 : null);
-    const smtpSsl = parseOptionalBoolean(body.smtp_ssl, true);
+    const smtpSsl = parseOptionalBoolean(
+        body.smtp_ssl,
+        smtpPort === 587 || smtpPort === 25 ? false : smtpPort === 465 ? true : null,
+    );
     const rawProxyPolicy = typeof body.proxy_policy === "string" ? body.proxy_policy.trim().toLowerCase() : "auto";
     const proxyPolicy = ["auto", "always", "never"].includes(rawProxyPolicy) ? rawProxyPolicy : "auto";
 
@@ -172,6 +181,10 @@ const executeCreateAccount = async (c: Context<HonoCustomType>, body: Record<str
     }
     if (!ALLOWED_SOURCES.has(source)) return c.text(msgs.InvalidInputMsg, 400);
     if (!ALLOWED_PROTOCOLS.has(protocol)) return c.text(msgs.InvalidInputMsg, 400);
+    const accountDomain = getMailDomain(username);
+    if (accountDomain && includesDomain(getDomains(c), accountDomain)) {
+        return c.text(msgs.InvalidDomainMsg, 400);
+    }
     if (protocol === "pop3" && (!pop3Host || pop3Port == null
         || !validatePop3Settings(parsedPop3Ssl, pop3UseStls, useSsl === true))) {
         return c.text(msgs.InvalidInputMsg, 400);
@@ -240,7 +253,7 @@ const executeCreateAccount = async (c: Context<HonoCustomType>, body: Record<str
         ).bind(id, user_id, label || null, source, host, port, username, credEnc,
             protocol, foldersJson, oauthEnc, useSsl ? 1 : 0, pop3Host, pop3Port,
             pop3Ssl == null ? null : pop3Ssl ? 1 : 0, pop3UseStls ? 1 : 0,
-            smtpHost, smtpPort, smtpSsl ? 1 : 0, proxyPolicy, aliasesJson, now).run();
+            smtpHost, smtpPort, smtpSsl == null ? null : smtpSsl ? 1 : 0, proxyPolicy, aliasesJson, now).run();
     } catch (e) {
         const error = e as Error;
         if (error.message && error.message.includes("UNIQUE")) {
@@ -411,13 +424,23 @@ const UserMailAccountsModule = {
             `SELECT enabled FROM user_mail_accounts WHERE id = ? AND user_id = ?`
         ).bind(id, user_id).first<{ enabled: number }>();
         if (!row) return c.text(msgs.AddressNotFoundMsg, 404);
+        await ensureAccountLifecycleTable(c.env.DB);
         const state = await lifecycleState(c.env.DB, id);
         if (state === "deleting" || state === "purged") {
             return c.json({ error: "account is being deleted" }, 409);
         }
-        await c.env.DB.prepare(
-            `UPDATE user_mail_accounts SET enabled = ? WHERE id = ? AND user_id = ?`
+        const result = await c.env.DB.prepare(
+            `UPDATE user_mail_accounts SET enabled = ?
+              WHERE id = ? AND user_id = ?
+                AND NOT EXISTS (
+                    SELECT 1 FROM mail_account_lifecycle l
+                     WHERE l.account_id = user_mail_accounts.id
+                       AND l.state IN ('deleting', 'purged')
+                )`
         ).bind(row.enabled === 1 ? 0 : 1, id, user_id).run();
+        if (((result.meta as { changes?: number })?.changes ?? 0) !== 1) {
+            return c.json({ error: "account is being deleted" }, 409);
+        }
         return c.json({ success: true, enabled: row.enabled !== 1 });
     },
 

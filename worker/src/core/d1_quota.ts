@@ -29,10 +29,12 @@ import {
     type QuotaDelta,
 } from "./d1_quota_limits.ts";
 import {
-    acquireHourlyReadAllowance,
+    beginHourlyReadScope,
+    endHourlyReadScope,
     peekHourlyGateState,
     recordHourlyUsage,
     resetHourlyGateForTests,
+    runWithHourlyReadGate,
     setHourlyGateClock,
 } from "./d1_quota_hourly_gate.ts";
 
@@ -222,9 +224,12 @@ const wrapStatement = (stmt: D1PreparedStatement, env?: Bindings, query?: string
                 // does. Callers of first() in this Worker are COUNT(*) or unique
                 // lookups (0–1 rows); do not use first() on unbounded SELECT *.
                 return async <T = unknown>(colName?: string): Promise<T | null> => {
-                    if (env && gated) await acquireHourlyReadAllowance(env);
-                    const result = await target.all<Record<string, unknown>>();
-                    await recordD1Quota(resultDelta(result), env);
+                    const result = await runWithHourlyReadGate(
+                        env,
+                        gated,
+                        () => target.all<Record<string, unknown>>(),
+                        (res) => recordD1Quota(resultDelta(res), env),
+                    );
                     const row = result.results?.[0] ?? null;
                     if (row == null) return null;
                     if (colName !== undefined) {
@@ -239,20 +244,22 @@ const wrapStatement = (stmt: D1PreparedStatement, env?: Bindings, query?: string
                 };
             }
             if (prop === "all") {
-                return async <T = Record<string, unknown>>(...args: unknown[]) => {
-                    if (env && gated) await acquireHourlyReadAllowance(env);
-                    const result = await (target.all as (...a: unknown[]) => Promise<D1Result<T>>).apply(target, args);
-                    await recordD1Quota(resultDelta(result), env);
-                    return result;
-                };
+                return async <T = Record<string, unknown>>(...args: unknown[]) =>
+                    runWithHourlyReadGate(
+                        env,
+                        gated,
+                        () => (target.all as (...a: unknown[]) => Promise<D1Result<T>>).apply(target, args),
+                        (res) => recordD1Quota(resultDelta(res), env),
+                    );
             }
             if (prop === "run") {
-                return async (...args: unknown[]) => {
-                    if (env && gated) await acquireHourlyReadAllowance(env);
-                    const result = await (target.run as (...a: unknown[]) => Promise<D1Result>).apply(target, args);
-                    await recordD1Quota(resultDelta(result), env);
-                    return result;
-                };
+                return async (...args: unknown[]) =>
+                    runWithHourlyReadGate(
+                        env,
+                        gated,
+                        () => (target.run as (...a: unknown[]) => Promise<D1Result>).apply(target, args),
+                        (res) => recordD1Quota(resultDelta(res), env),
+                    );
             }
             const value = Reflect.get(target, prop, receiver);
             return typeof value === "function" ? value.bind(target) : value;
@@ -283,17 +290,20 @@ export const wrapD1 = (db: D1Database, env?: Bindings): D1Database => {
                 return (query: string) => wrapStatement(target.prepare(query), env, query);
             }
             if (prop === "batch") {
-                return async <T = unknown>(statements: D1PreparedStatement[]) => {
-                    if (env && statements.some(isReadBatchStatement)) await acquireHourlyReadAllowance(env);
-                    const results = await target.batch<T>(statements.map(unwrapStatement));
-                    let rows_read = 0, rows_written = 0;
-                    for (const d of results.map(resultDelta)) {
-                        rows_read = checkedSum(rows_read, d.rows_read);
-                        rows_written = checkedSum(rows_written, d.rows_written);
-                    }
-                    await recordD1Quota({ rows_read, rows_written }, env);
-                    return results;
-                };
+                return async <T = unknown>(statements: D1PreparedStatement[]) =>
+                    runWithHourlyReadGate(
+                        env,
+                        statements.some(isReadBatchStatement),
+                        () => target.batch<T>(statements.map(unwrapStatement)),
+                        async (results) => {
+                            let rows_read = 0, rows_written = 0;
+                            for (const d of results.map(resultDelta)) {
+                                rows_read = checkedSum(rows_read, d.rows_read);
+                                rows_written = checkedSum(rows_written, d.rows_written);
+                            }
+                            await recordD1Quota({ rows_read, rows_written }, env);
+                        },
+                    );
             }
             const value = Reflect.get(target, prop, receiver);
             return typeof value === "function" ? value.bind(target) : value;
@@ -307,6 +317,8 @@ export const attachD1Quota = (env: Bindings): Bindings => {
     if (!env.DB) return env;
     return { ...env, DB: wrapD1(env.DB, env) };
 };
+
+export { beginHourlyReadScope, endHourlyReadScope };
 
 export const maybeFlushD1Quota = (
     env: Bindings,

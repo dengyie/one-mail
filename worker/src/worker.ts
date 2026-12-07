@@ -22,7 +22,8 @@ import { recordAdminFailure, clearAdminFailures, decideAdminAuth, getAdminFailCo
 
 import { resolveCorsOrigin } from './cors_policy';
 import shardApi from './unified/shard_routes.ts';
-import { attachD1Quota, flushD1Quota, isShardMode, maybeFlushD1Quota } from './core/d1_quota.ts';
+import { attachD1Quota, beginHourlyReadScope, endHourlyReadScope, flushD1Quota, isShardMode, maybeFlushD1Quota } from './core/d1_quota.ts';
+import { commonGetUserRole } from './common';
 import { handleApiError } from "./core/http_error.ts";
 import { PasskeyChallengeDurableObject } from './user_api/passkey_challenge_do.ts';
 import { D1QuotaCoordinatorDurableObject } from './core/d1_quota_coordinator_do.ts';
@@ -189,13 +190,19 @@ const checkoutUserRolePayload = async (
 			return;
 		}
 		if (typeof payload?.user_role !== "string") return;
-		// isActiveUser 三态在此有意折叠为布尔：access_token 只是 UX 信号
-		// （角色前缀/角色徽标），无论「确认无效(false)」还是「无法判定(null)」
-		// 都直接跳过、走默认前缀兜底，不影响任何授权面。
+		const sessionUser = c.get("userPayload");
+		if (sessionUser?.user_id !== undefined && payload.user_id !== sessionUser.user_id) {
+			return;
+		}
+		// Resolve role authoritatively from user_roles rather than trusting
+		// cached JWT role claims past revocation.
 		if (!(await isActiveUser(c.env.DB, payload.user_id, payload.user_email))) {
 			return;
 		}
-		c.set("userRolePayload", payload.user_role);
+		const dbRole = await commonGetUserRole(c, Number(payload.user_id));
+		if (dbRole?.role) {
+			c.set("userRolePayload", dbRole.role);
+		}
 	} catch (e) {
 		console.error("[auth] access token verify failed (UX role signal skipped)", e);
 	}
@@ -221,16 +228,13 @@ app.use('/api/*', async (c, next) => {
 		await next();
 		return;
 	}
+	if (c.req.path === "/api/send_mail" && c.req.method === "POST") {
+		await checkUserPayload(c);
+	}
 	if (c.req.path.startsWith("/api/settings")
 		|| c.req.path.startsWith("/api/send_mail")
 	) {
 		await checkoutUserRolePayload(c);
-	}
-	// Optional. A reply to a bound Gmail mailbox is routed through that
-	// account only when this token belongs to the address owner. No token
-	// leaves /api/send_mail on the address JWT path it already used.
-	if (c.req.path === "/api/send_mail" && c.req.method === "POST") {
-		await checkUserPayload(c);
 	}
 	if (c.req.path.startsWith("/api/address_login")) {
 		await next();
@@ -484,12 +488,16 @@ export default {
 			return fleetApi.fetch(request, env, ctx);
 		}
 		const instrumented = withQuotaEnv(env);
+		beginHourlyReadScope();
 		try {
 			if (isShardMode(instrumented)) {
 				return await shardOnlyApp.fetch(request, instrumented, ctx);
 			}
 			return await app.fetch(request, instrumented, ctx);
 		} finally {
+			void endHourlyReadScope(instrumented, (promise) => ctx.waitUntil(promise.catch((error: unknown) => {
+				console.error("D1 hourly slop release failed", { error });
+			})));
 			scheduleQuotaFlush(instrumented, ctx);
 		}
 	},
@@ -504,19 +512,25 @@ export default {
 			return;
 		}
 		const instrumented = withQuotaEnv(env);
+		beginHourlyReadScope();
 		try {
 			return await email(message, instrumented, ctx);
 		} finally {
+			void endHourlyReadScope(instrumented, (promise) => ctx.waitUntil(promise.catch((error: unknown) => {
+				console.error("D1 hourly slop release failed", { error });
+			})));
 			scheduleQuotaFlush(instrumented, ctx);
 		}
 	},
 	async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
 		deployedFleetMode(env);
 		const instrumented = withQuotaEnv(env);
+		beginHourlyReadScope();
 		try {
 			return await scheduled(event, instrumented, ctx);
 		} finally {
 			try {
+				await endHourlyReadScope(instrumented);
 				await flushD1Quota(instrumented);
 			} catch (error) {
 				console.error("Scheduled D1 telemetry flush failed", { error });

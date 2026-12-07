@@ -43,6 +43,7 @@ import {
 import {
     UNIFIED_EMAIL_ORDER,
     UNIFIED_EMAIL_SELECT,
+    boundedEmailFilter,
     withUnifiedAliasFields,
     withUnifiedAliasFieldsAll,
 } from "./unified_sql.ts";
@@ -230,7 +231,7 @@ export const listEmails = async (c: Context<HonoCustomType>) => {
         });
     }
 
-    const { where, params } = await resolveScopedEmailFilter(c, rest);
+    const { where, params } = boundedEmailFilter(await resolveScopedEmailFilter(c, rest));
 
     // Explicit offset keeps the legacy response/query contract for existing
     // integrations. When offset is omitted, cursor mode is the default path.

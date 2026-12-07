@@ -25,7 +25,7 @@ const createNewAddress = async (c: Context<HonoCustomType>) => {
 
     // 如果启用了禁止匿名创建，且用户已登录，检查地址数量限制
     if (anonymousForbidden && userPayload) {
-        const userRole = c.get("userRolePayload") ?? (await commonGetUserRole(c, userPayload.user_id))?.role;
+        const userRole = (await commonGetUserRole(c, userPayload.user_id))?.role;
         if (await isAddressCountLimitReached(c, userPayload.user_id, userRole)) {
             return c.text(msgs.MaxAddressCountReachedMsg, 400)
         }

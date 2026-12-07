@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { recordD1Quota, resetD1QuotaStateForTests, viewD1Quota } from "./d1_quota.ts";
+import { attachD1Quota, beginHourlyReadScope, endHourlyReadScope, recordD1Quota, resetD1QuotaStateForTests, viewD1Quota } from "./d1_quota.ts";
 import { D1_ROWS_READ_HOURLY_LIMIT } from "./d1_quota_limits.ts";
 import {
     D1HourlyReadBudgetError,
     acquireHourlyReadAllowance,
+    flushIdleHourlySlop,
     peekHourlyGateState,
 } from "./d1_quota_hourly_gate.ts";
 import { D1QuotaCoordinatorDurableObject } from "./d1_quota_coordinator_do.ts";
@@ -194,8 +195,6 @@ test("a real query releases its unused reservation slop back to the hour", async
 // wrapped binding, and batch() must count each statement's meta exactly once.
 // ---------------------------------------------------------------------------
 
-import { attachD1Quota } from "./d1_quota.ts";
-
 const fakeD1 = () => {
     let batches = 0;
     let runs = 0;
@@ -331,4 +330,77 @@ test("viewD1Quota reflects coordinator hourly usage on a fresh isolate", async (
     const view = await viewD1Quota({ D1_QUOTA_COORDINATOR: { getByName: () => stub } });
     assert.equal(view.hour_key, "2026-11-19T08");
     assert.equal(view.rows_read_hour, 42_000);
+});
+
+test("Promise.all concurrent D1 reads never erase shared DO hourly budget", async () => {
+    clockRef.value = HOUR0 + 1_000;
+    resetD1QuotaStateForTests(fakeClock());
+    const stub = coordinatorStub();
+    await reserveViaDo(stub, {
+        action: "reserve", shard_id: "primary", hour_key: "2026-11-19T08",
+        rows_read: 50_000, now: clockRef.value,
+    });
+    const concurrentDb = {
+        prepare: () => ({
+            bind: function () { return this; },
+            all: async () => ({ results: [{ ok: 1 }], meta: { rows_read: 10, rows_written: 0 } }),
+            run: async () => ({ results: [], meta: { rows_read: 0, rows_written: 0 } }),
+        }),
+        batch: async () => [],
+    };
+    const env = attachD1Quota({ DB: concurrentDb, D1_QUOTA_COORDINATOR: { getByName: () => stub } });
+    await Promise.all(Array.from({ length: 4 }, () => env.DB.prepare("select 1").all()));
+    const { payload } = await reserveViaDo(stub, {
+        action: "reserve", shard_id: "primary", hour_key: "2026-11-19T08",
+        rows_read: D1_ROWS_READ_HOURLY_LIMIT, now: clockRef.value,
+    });
+    assert.equal(payload.remaining, 0);
+    assert.equal(payload.granted, D1_ROWS_READ_HOURLY_LIMIT - 50_040);
+});
+
+test("request scope amortizes sequential D1 reads into 1 reserve + 1 end-of-scope release", async () => {
+    clockRef.value = HOUR0 + 1_000;
+    resetD1QuotaStateForTests(fakeClock());
+    const stub = coordinatorStub();
+    let reserveCalls = 0;
+    const origFetch = stub.fetch.bind(stub);
+    const countingStub = {
+        async fetch(req, init) {
+            const clone = req.clone ? req.clone() : req;
+            try {
+                const body = await clone.json();
+                if (body?.action === "reserve") reserveCalls += 1;
+            } catch { /* ignore */ }
+            return origFetch(req, init);
+        },
+    };
+    const smallDb = {
+        prepare: () => ({
+            bind: function () { return this; },
+            all: async () => ({ results: [{ ok: 1 }], meta: { rows_read: 5, rows_written: 0 } }),
+            run: async () => ({ results: [], meta: { rows_read: 0, rows_written: 0 } }),
+        }),
+        batch: async () => [],
+    };
+    const env = attachD1Quota({ DB: smallDb, D1_QUOTA_COORDINATOR: { getByName: () => countingStub } });
+    beginHourlyReadScope();
+    for (let i = 0; i < 10; i++) {
+        await env.DB.prepare(`select ${i}`).all();
+    }
+    assert.equal(reserveCalls, 1);
+    await endHourlyReadScope(env);
+    assert.equal(reserveCalls, 2);
+});
+
+test("hour rollover HTTP 400 on slop release does not mark coordinator unavailable", async () => {
+    clockRef.value = HOUR0 + 1_000;
+    resetD1QuotaStateForTests(fakeClock());
+    const stub = coordinatorStub();
+    const env = { D1_QUOTA_COORDINATOR: { getByName: () => stub } };
+    await acquireHourlyReadAllowance(env);
+    // Advance past the hour boundary before releasing leftover slop.
+    clockRef.value = HOUR0 + HOUR_MS + 1_000;
+    await flushIdleHourlySlop(env);
+    const view = await viewD1Quota(env);
+    assert.equal(view.accounting_issues.includes("COORDINATOR_UNAVAILABLE"), false);
 });

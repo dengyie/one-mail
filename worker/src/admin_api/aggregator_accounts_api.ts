@@ -33,6 +33,17 @@ export const exportForAggregator = async (c: Context<HonoCustomType>) => {
                 pop3_use_stls, can_send, smtp_host, smtp_port, smtp_ssl, proxy_policy
          FROM user_mail_accounts WHERE enabled = 1`,
     ).all<MailAccountRow>();
+    const blockedIds = new Set<string>();
+    try {
+        const { results: lifecycleRows } = await c.env.DB.prepare(
+            `SELECT account_id FROM mail_account_lifecycle WHERE state IN ('deleting', 'purged')`,
+        ).all<{ account_id: string }>();
+        for (const r of lifecycleRows || []) {
+            if (r.account_id) blockedIds.add(r.account_id);
+        }
+    } catch {
+        // Legacy DB without mail_account_lifecycle table yet.
+    }
     const spamByAccount = new Map<string, string[]>();
     try {
         const { results: spamRows } = await c.env.DB.prepare(
@@ -49,6 +60,7 @@ export const exportForAggregator = async (c: Context<HonoCustomType>) => {
     }
     const out = [];
     for (const r of results || []) {
+        if (blockedIds.has(r.id)) continue;
         let password: string;
         let oauth: string | null = null;
         try {
@@ -116,8 +128,9 @@ export const reportStatus = async (c: Context<HonoCustomType>) => {
 export const reportRefreshToken = async (c: Context<HonoCustomType>) => {
     const { id } = c.req.param();
     const msgs = i18n.getMessagesbyContext(c);
-    const body = await c.req.json().catch(() => ({})) as { refresh_token?: string };
+    const body = await c.req.json().catch(() => ({})) as { refresh_token?: string; expected_prev_rt?: string };
     const refreshToken = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
+    const expectedPrevRt = typeof body.expected_prev_rt === "string" ? body.expected_prev_rt.trim() : "";
     if (!refreshToken || refreshToken.length > 4096) {
         return c.text(msgs.InvalidInputMsg, 400);
     }
@@ -128,6 +141,17 @@ export const reportRefreshToken = async (c: Context<HonoCustomType>) => {
     let oauthJson: string;
     try {
         const decrypted = row.oauth_enc ? await decryptCred(c, row.oauth_enc) : null;
+        if (expectedPrevRt && decrypted) {
+            try {
+                const currentObj = JSON.parse(decrypted) as { refresh_token?: unknown };
+                const currentRt = typeof currentObj?.refresh_token === "string" ? currentObj.refresh_token.trim() : "";
+                if (currentRt && currentRt !== expectedPrevRt && currentRt !== refreshToken) {
+                    return c.json({ error: "refresh_token already updated (CAS mismatch)" }, 409);
+                }
+            } catch {
+                // Fall through to mergeRotatedRefreshToken validation.
+            }
+        }
         const merged = mergeRotatedRefreshToken(decrypted, refreshToken);
         if (!merged.ok) {
             console.error(`refresh_token write-back rejected for ${id}: ${merged.reason}`);
@@ -139,9 +163,17 @@ export const reportRefreshToken = async (c: Context<HonoCustomType>) => {
         return c.text(msgs.InvalidInputMsg, 500);
     }
     const oauthEnc = await encryptCred(c, oauthJson);
-    await c.env.DB.prepare(
-        `UPDATE user_mail_accounts SET oauth_enc = ?, last_error = NULL WHERE id = ?`,
-    ).bind(oauthEnc, id).run();
+    const { meta } = await c.env.DB.prepare(
+        `UPDATE user_mail_accounts SET oauth_enc = ?, last_error = NULL WHERE id = ? AND oauth_enc IS ?`,
+    ).bind(oauthEnc, id, row.oauth_enc).run();
+    const changes = (meta as { changes?: number })?.changes ?? 0;
+    if (changes === 0) {
+        const stillExists = await c.env.DB.prepare(
+            `SELECT 1 AS ok FROM user_mail_accounts WHERE id = ?`,
+        ).bind(id).first<{ ok: number }>();
+        if (!stillExists) return c.json({ error: "not found" }, 404);
+        return c.json({ error: "concurrent refresh_token update" }, 409);
+    }
     return c.json({ success: true });
 };
 

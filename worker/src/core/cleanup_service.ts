@@ -87,7 +87,15 @@ export const cleanup = async (
                 `id IN (
                     SELECT id FROM address
                     WHERE (source_meta IS NULL OR source_meta != 'external')
-                      AND name COLLATE NOCASE NOT IN (SELECT DISTINCT address FROM raw_mails WHERE address IS NOT NULL)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM raw_mails rm
+                           WHERE rm.address COLLATE NOCASE = address.name
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM emails e
+                           WHERE e.source = 'cf_routing'
+                             AND e.to_addr COLLATE NOCASE = address.name
+                      )
                       AND created_at < datetime('now', '-${cleanDays} day')
                     ORDER BY created_at, id
                     LIMIT ${cleanupBatchSize})`,

@@ -92,7 +92,7 @@ test("verifCodes non-admin user domain filter stays scoped to tenant ownership w
     assert.deepEqual(res.body.results.map((r) => r.code), ["123456"]);
     const { sql, binds } = captured();
     assert.ok(!sql.includes("0=1"), "must not trigger 0=1 fail-closed breaker for valid domain query");
-    assert.ok(sql.includes("emails.account_id IN"), "must contain tenant ownership clause");
+    assert.ok(sql.includes("e_ext.account_id IN"), "must contain tenant ownership clause");
     assert.ok(sql.includes("emails.source = 'cf_routing' AND emails.to_addr COLLATE NOCASE LIKE ? ESCAPE '\\'"));
     assert.ok(binds.includes("%@dengyie.tech"), "must bind domain suffix parameter");
     assert.ok(binds.includes("u_tenant_42"), "must bind tenant user_id");

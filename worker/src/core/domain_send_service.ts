@@ -24,12 +24,14 @@ import {
     sendMailBySmtp,
     sendMailToVerifyAddress,
 } from './send_transports';
+import { singleHeaderValue } from './send_guard';
 import { saveSendbox, saveSendboxIfMissing } from './sendbox_store';
 import { getSendBalanceState, reserveSendBalance, refundSendBalance } from '../mails_api/send_balance';
 import {
     reserveSendMailLimit,
     type SendMailLimitReservation,
     hashSendMailRequest,
+    scopeSendMailIdempotencyKey,
     SendMailDeliveryUnknownError,
 } from '../mails_api/send_mail_limit_utils';
 
@@ -65,20 +67,32 @@ export const sendMail = async (
         isAdmin: options?.isAdmin,
     });
     let balanceReserved = false;
-    const { to_mail, subject, content } = reqJson;
-    if (!to_mail) {
+    const rawToMail = typeof reqJson.to_mail === 'string' ? reqJson.to_mail.trim() : '';
+    const SAFE_SINGLE_EMAIL_RE = /^[^\s@<>,"'\\;:\r\n\0]+@[^\s@<>,"'\\;:\r\n\0]+\.[^\s@<>,"'\\;:\r\n\0]+$/;
+    if (!rawToMail || rawToMail.length > 254 || !SAFE_SINGLE_EMAIL_RE.test(rawToMail)) {
         throw new Error(msgs.InvalidToMailMsg);
     }
+    const to_mail = rawToMail;
     const sendBlockList = await getJsonSetting(c, CONSTANTS.SEND_BLOCK_LIST_KEY) as string[];
     if (recipientIsBlocked(to_mail, sendBlockList)) {
         throw new Error(msgs.AddressBlockedMsg);
     }
+    const subject = typeof reqJson.subject === 'string' ? reqJson.subject : '';
     if (!subject) {
         throw new Error(msgs.SubjectEmptyMsg);
     }
+    if (/[\r\n\0]/.test(subject) || subject.length > 998) {
+        throw new Error(msgs.InvalidInputMsg);
+    }
+    if ((reqJson.from_name && singleHeaderValue(reqJson.from_name) === null)
+        || (reqJson.to_name && singleHeaderValue(reqJson.to_name) === null)) {
+        throw new Error(msgs.InvalidInputMsg);
+    }
+    const { content } = reqJson;
     if (!content) {
         throw new Error(msgs.ContentEmptyMsg);
     }
+    const sanitizedReq: SendMailBody = { ...reqJson, to_mail };
     const domainResendToken = getDomainResendToken(c.env, mailDomain);
     let smtpParseError: SmtpConfigError | null = null;
     let smtpConfig: WorkerMailerOptions | null = null;
@@ -131,7 +145,10 @@ export const sendMail = async (
     }
 
     try {
-        const idempotencyKey = options?.idempotencyKey;
+        const rawIdempotencyKey = options?.idempotencyKey;
+        const idempotencyKey = rawIdempotencyKey
+            ? scopeSendMailIdempotencyKey('addr', address, rawIdempotencyKey)
+            : undefined;
         const requestHash = idempotencyKey ? await hashSendMailRequest({ address, reqJson }) : undefined;
         sendMailLimitReservation = await reserveSendMailLimit(c, { idempotencyKey, requestHash });
         if (sendMailLimitReservation?.replay === "sent") {
@@ -165,13 +182,13 @@ export const sendMail = async (
             providerDispatchStarted = true;
         }
         if (sendByVerifiedAddressList) {
-            await sendMailToVerifyAddress(c, address, reqJson);
+            await sendMailToVerifyAddress(c, address, sanitizedReq);
         } else if (channel.kind === 'resend') {
-            providerMessageId = await sendMailByResend(address, reqJson, channel.token);
+            providerMessageId = await sendMailByResend(address, sanitizedReq, channel.token);
         } else if (channel.kind === 'smtp') {
-            await sendMailBySmtp(c, address, reqJson, channel.options);
+            await sendMailBySmtp(c, address, sanitizedReq, channel.options);
         } else if (channel.kind === 'binding') {
-            await sendMailByBinding(c, address, reqJson);
+            await sendMailByBinding(c, address, sanitizedReq);
         } else {
             throw new Error(msgs.EnableResendOrSmtpOrSendMailMsg + ' (' + mailDomain + ')');
         }

@@ -88,18 +88,18 @@ function normalizeName(raw) {
     return raw.split(".").pop().replace(/["`[\]]/g, "");
 }
 
-function loadSchemaText() {
-    return SCHEMA_FILES
-        .map((name) => {
-            const path = join(DB_DIR, name);
-            return { name, text: readFileSync(path, "utf8") };
-        })
-        .reduce((acc, { text }) => `${acc}\n${text}`, "");
+function loadSchemas() {
+    return SCHEMA_FILES.map((name) => {
+        const path = join(DB_DIR, name);
+        return { name, objects: objectsIn(readFileSync(path, "utf8")) };
+    });
 }
 
 function main() {
-    const schemaText = loadSchemaText();
-    const known = objectsIn(schemaText);
+    const schemas = loadSchemas();
+    const schemaByName = new Map(schemas.map((s) => [s.name, s.objects]));
+    const primaryObjects = schemaByName.get("schema.sql") ?? new Map();
+    const shardObjects = schemaByName.get("shard-schema.sql") ?? new Map();
 
     const drift = [];
     const migrationFiles = readdirSync(DB_DIR)
@@ -125,8 +125,23 @@ function main() {
     }
 
     for (const [name, { kind, migration }] of liveObjects) {
-        if (!known.has(name)) {
+        if (!primaryObjects.has(name) && !shardObjects.has(name)) {
             drift.push({ migration, kind, name });
+        }
+    }
+
+    // Verify 2026-09-12 rendered indexes cannot resurrect 2026-12-08 dropped indexes.
+    const retiredScript = readFileSync(join(DB_DIR, "2026-12-08-d1-efficiency-indexes.sql"), "utf8");
+    const retiredDrops = new Set(eventsIn(retiredScript).filter((ev) => ev.type === "drop").map((ev) => ev.name));
+    const providerSql = readFileSync(join(DB_DIR, "2026-09-12-provider-message-identity.sql"), "utf8");
+    const rendererPy = readFileSync(join(DB_DIR, "render_idempotent_d1_migration.py"), "utf8");
+    for (const ev of eventsIn(providerSql)) {
+        if (ev.type === "create" && retiredDrops.has(ev.name) && !rendererPy.includes(`"${ev.name}"`)) {
+            drift.push({
+                migration: "2026-09-12-provider-message-identity.sql",
+                kind: ev.kind,
+                name: `${ev.name} (resurrected unless stripped in render_idempotent_d1_migration.py)`,
+            });
         }
     }
 

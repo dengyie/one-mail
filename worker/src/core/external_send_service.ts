@@ -13,6 +13,7 @@ import {
     type ResolvedOutboundAttachment,
 } from './outbound_mail';
 import { recipientIsBlocked } from './send_guard';
+import { lifecycleState } from '../unified/account_lifecycle_schema.ts';
 import { loadOriginalMail } from './gmail_reply_resolver';
 import { saveSendbox } from './sendbox_store';
 import {
@@ -20,6 +21,7 @@ import {
     completeSendMailIdempotency,
     releaseSendMailIdempotency,
     reserveSendMailIdempotency,
+    scopeSendMailIdempotencyKey,
 } from '../mails_api/send_mail_limit_utils';
 import {
     enqueueJobWithAttachments,
@@ -72,6 +74,10 @@ export const enqueueExternalSend = async (
         id: string; source: string; username: string; enabled: number; can_send: number;
     }>();
     if (!account) {
+        return c.text(msgs.ExternalAccountNotFoundMsg, 404);
+    }
+    const lcState = await lifecycleState(c.env.DB, account.id);
+    if (lcState === 'deleting' || lcState === 'purged') {
         return c.text(msgs.ExternalAccountNotFoundMsg, 404);
     }
     if (account.enabled !== 1 || account.can_send !== 1) {
@@ -129,10 +135,13 @@ export const enqueueExternalSend = async (
     }
 
     const requestHash = await computeOutboundRequestHash({ account_id: accountId, payload: routedPayload });
+    const scopedIdempotencyKey = idempotencyKey
+        ? scopeSendMailIdempotencyKey('user', userId, idempotencyKey)
+        : '';
 
     let keyOwned = false;
-    if (idempotencyKey) {
-        const reservation = await reserveSendMailIdempotency(c.env.DB, idempotencyKey, requestHash);
+    if (scopedIdempotencyKey) {
+        const reservation = await reserveSendMailIdempotency(c.env.DB, scopedIdempotencyKey, requestHash);
         if (reservation.status === 'conflict') {
             throw new SendMailIdempotencyConflictError();
         }
@@ -153,8 +162,9 @@ export const enqueueExternalSend = async (
               ORDER BY rowid DESC LIMIT 1`,
         ).bind(accountId, requestHash).first<{ id: string; status: string }>();
         if (existing) {
-            if (idempotencyKey) {
-                await completeSendMailIdempotency(c.env.DB, idempotencyKey, existing.id);
+            keyOwned = false;
+            if (scopedIdempotencyKey) {
+                await completeSendMailIdempotency(c.env.DB, scopedIdempotencyKey, existing.id);
             }
             return existingJobResponse(c, existing.id, existing.status);
         }
@@ -165,8 +175,8 @@ export const enqueueExternalSend = async (
         if (routedPayload.attachments?.length) {
             const resolution = await resolveOutboundAttachments(c.env.DB, userId, routedPayload.attachments);
             if (!resolution.ok) {
-                if (idempotencyKey && keyOwned) {
-                    await releaseSendMailIdempotency(c.env.DB, idempotencyKey).catch(() => undefined);
+                if (scopedIdempotencyKey && keyOwned) {
+                    await releaseSendMailIdempotency(c.env.DB, scopedIdempotencyKey).catch(() => undefined);
                 }
                 return c.text(resolution.reason, 400);
             }
@@ -195,20 +205,24 @@ export const enqueueExternalSend = async (
                   WHERE account_id = ? AND request_hash = ? LIMIT 1`,
             ).bind(accountId, requestHash).first<{ id: string; status: string }>();
             if (winner) {
-                if (idempotencyKey) {
-                    await completeSendMailIdempotency(c.env.DB, idempotencyKey, winner.id);
+                keyOwned = false;
+                if (scopedIdempotencyKey) {
+                    await completeSendMailIdempotency(c.env.DB, scopedIdempotencyKey, winner.id);
                 }
                 return existingJobResponse(c, winner.id, winner.status);
             }
-            if (idempotencyKey && keyOwned) {
-                await releaseSendMailIdempotency(c.env.DB, idempotencyKey).catch(() => undefined);
+            if (scopedIdempotencyKey && keyOwned) {
+                await releaseSendMailIdempotency(c.env.DB, scopedIdempotencyKey).catch(() => undefined);
             }
             if (outcome.status === 'conflict') throw outcome.error;
             return c.text('attachment is no longer available', 400);
         }
 
-        if (idempotencyKey) {
-            await completeSendMailIdempotency(c.env.DB, idempotencyKey, id);
+        // The outbound job row is already committed in D1; keep the idempotency
+        // reservation even if completion/sendbox persistence throws below.
+        keyOwned = false;
+        if (scopedIdempotencyKey) {
+            await completeSendMailIdempotency(c.env.DB, scopedIdempotencyKey, id);
         }
 
         await saveSendbox(c, routedPayload.from_addr, {
@@ -227,8 +241,8 @@ export const enqueueExternalSend = async (
 
         return c.json({ status: 'queued', job_id: id });
     } catch (error) {
-        if (idempotencyKey && keyOwned) {
-            await releaseSendMailIdempotency(c.env.DB, idempotencyKey).catch(() => undefined);
+        if (scopedIdempotencyKey && keyOwned) {
+            await releaseSendMailIdempotency(c.env.DB, scopedIdempotencyKey).catch(() => undefined);
         }
         throw error;
     }

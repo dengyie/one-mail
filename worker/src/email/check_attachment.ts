@@ -2,6 +2,18 @@ import { getBooleanValue } from "../utils";
 import { commonParseMail } from "../common";
 import { createMimeMessage } from "mimetext";
 
+const REBUILT_SKIP_HEADERS = new Set([
+    "content-type",
+    "content-transfer-encoding",
+    "content-disposition",
+    "content-id",
+    "content-description",
+    "mime-version",
+    "from",
+    "to",
+    "subject",
+]);
+
 export const remove_attachment_if_need = async (
     env: Bindings,
     parsedEmailContext: ParsedEmailContext,
@@ -22,6 +34,8 @@ export const remove_attachment_if_need = async (
     const msg = createMimeMessage();
     if (parsedEmail?.headers) {
         for (const header of parsedEmail.headers) {
+            const key = header["key"]?.trim().toLowerCase();
+            if (!key || REBUILT_SKIP_HEADERS.has(key)) continue;
             try {
                 msg.setHeader(header["key"], header["value"]);
             } catch (error) {
@@ -48,4 +62,5 @@ export const remove_attachment_if_need = async (
         });
     }
     parsedEmailContext.rawEmail = msg.asRaw();
+    parsedEmailContext.parsedEmail = undefined;
 }

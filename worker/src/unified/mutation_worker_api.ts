@@ -223,6 +223,16 @@ export const reportMutationResult = async (c: Context<HonoCustomType>) => {
         )`;
         const results = await c.env.DB.batch([
             c.env.DB.prepare(
+                `DELETE FROM emails
+                  WHERE id != ?
+                    AND account_id = ?
+                    AND (source_key = ? OR (provider = 'imap' AND imap_uid = ?))
+                    AND ${leaseGuard}`,
+            ).bind(
+                job.email_id, job.account_id, projection.sourceKey, projection.sourceKey,
+                job.id, leaseToken,
+            ),
+            c.env.DB.prepare(
                 `UPDATE emails
                     SET source_folder = ?, source_folder_id = ?, source_key = ?,
                         provider_message_id = ?,

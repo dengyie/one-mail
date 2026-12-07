@@ -194,8 +194,14 @@ async function main() {
     });
     console.log(JSON.stringify(result, null, 2));
 
-    if (result.skipped) return;
     const strict = result.mode === "strict";
+    if (result.skipped) {
+        if (strict) {
+            console.error(`Deployment target strict check failed: ${result.reason || "skipped"}`);
+            process.exitCode = 1;
+        }
+        return;
+    }
     if (result.mismatches?.length > 0 || result.error) {
         const detail = result.error ?? result.mismatches.join("; ");
         if (strict) {

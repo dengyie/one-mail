@@ -241,7 +241,7 @@ test("a failed attachment resolution hands the idempotency key back", async () =
   assert.equal(response.status, 400);
   const release = db.calls.find((call) => /DELETE FROM gmail_reroute_idempotency/.test(call.sql));
   assert.ok(release, "the unfulfilled reservation must be released, not left to 409 later retries");
-  assert.equal(release.params[0], "key-1");
+  assert.equal(release.params[0], `user:${userId}:key-1`);
 });
 
 test("a lost binding race with no winner releases the key and rejects with 400", async () => {

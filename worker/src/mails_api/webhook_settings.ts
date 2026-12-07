@@ -2,7 +2,7 @@ import { Context } from "hono";
 import { CONSTANTS } from "../constants";
 import { AdminWebhookSettings, WebhookSettings } from "../models";
 import type { RawMailRow } from "../models";
-import { commonParseMail, sendWebhook, isValidWebhookHeaders } from "../common";
+import { commonParseMail, sendWebhook, isValidWebhookHeaders, isValidWebhookMethod, isValidWebhookBody } from "../common";
 import { resolveRawEmail } from "../gzip";
 import { isSafeWebhookUrl } from "../unified/webhook_url";
 import i18n from "../i18n";
@@ -35,6 +35,12 @@ async function saveWebhookSettings(c: Context<HonoCustomType>): Promise<Response
     // 可选的，落到内网即 SSRF。
     if (!isSafeWebhookUrl(settings.url)) {
         return c.text("unsafe webhook url", 400);
+    }
+    if (!isValidWebhookMethod(settings.method)) {
+        return c.text("invalid webhook method", 400);
+    }
+    if (!isValidWebhookBody(settings.body)) {
+        return c.text("invalid webhook body", 400);
     }
     if (!isValidWebhookHeaders(settings.headers)) {
         return c.text("invalid webhook headers (must be a JSON object)", 400);
