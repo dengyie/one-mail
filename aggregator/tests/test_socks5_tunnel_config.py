@@ -152,3 +152,127 @@ def test_idle_worker_logs_tunnel_down_diagnosis(monkeypatch, caplog):
                 "acc-gmail", *iw.get_socks5_proxy(),
             )
     assert any("SOCKS5 tunnel" in r.message and "acc-gmail" in r.message for r in caplog.records)
+
+
+def test_extract_connect_timeout_handles_socket_timeout_and_edge_values():
+    from imapclient import SocketTimeout
+    from one_mail_agg.proxy_client import _extract_connect_timeout
+
+    assert _extract_connect_timeout(SocketTimeout(connect=15.0, read=60.0)) == 15.0
+    assert _extract_connect_timeout(SocketTimeout(connect=None, read=60.0)) == 30.0
+    assert _extract_connect_timeout(20) == 20.0
+    assert _extract_connect_timeout(None) == 30.0
+    for invalid in (0, -5, float("nan"), float("inf"), "bad"):
+        assert _extract_connect_timeout(invalid) == 30.0
+
+
+def test_socks5_imap4_create_socket_accepts_socket_timeout(monkeypatch):
+    import ssl as std_ssl
+    from imapclient import SocketTimeout
+    import one_mail_agg.proxy_client as pc
+
+    seen_timeouts = []
+    sentinel_raw = object()
+    sentinel_wrapped = object()
+
+    def fake_create_socks5_socket(proxy_host, proxy_port, target_host, target_port, timeout=30.0):
+        seen_timeouts.append((proxy_host, proxy_port, target_host, target_port, timeout))
+        return sentinel_raw
+
+    monkeypatch.setattr(pc, "create_socks5_socket", fake_create_socks5_socket)
+    monkeypatch.setattr(pc, "get_socks5_proxy", lambda: ("127.0.0.1", 7897))
+
+    plain = pc.SOCKS5IMAP4.__new__(pc.SOCKS5IMAP4)
+    plain.host = "imap.gmail.com"
+    plain.port = 143
+    plain.proxy_host = None
+    plain.proxy_port = None
+    sock_plain = plain._create_socket(SocketTimeout(connect=15.0, read=60.0))
+    assert sock_plain is sentinel_raw
+
+    tls = pc.SOCKS5IMAP4_SSL.__new__(pc.SOCKS5IMAP4_SSL)
+    tls.host = "imap.gmail.com"
+    tls.port = 993
+    tls.proxy_host = None
+    tls.proxy_port = None
+
+    class _FakeCtx:
+        def wrap_socket(self, sock, server_hostname=None):
+            assert sock is sentinel_raw
+            assert server_hostname == "imap.gmail.com"
+            return sentinel_wrapped
+
+    tls.ssl_context = _FakeCtx()
+    sock_tls = tls._create_socket(SocketTimeout(connect=15.0, read=60.0))
+    assert sock_tls is sentinel_wrapped
+    assert seen_timeouts == [
+        ("127.0.0.1", 7897, "imap.gmail.com", 143, 15.0),
+        ("127.0.0.1", 7897, "imap.gmail.com", 993, 15.0),
+    ]
+    assert isinstance(std_ssl.create_default_context(), std_ssl.SSLContext)
+
+
+def test_proxied_imap_client_create_imap4_passes_float_timeout(monkeypatch):
+    import imaplib
+    import io
+    from imapclient import SocketTimeout
+    import one_mail_agg.proxy_client as pc
+
+    timeouts_seen = []
+
+    class _FakeSock:
+        def makefile(self, mode):
+            return io.BytesIO(b"* OK ready\r\n")
+
+        def sendall(self, data):
+            pass
+
+        def shutdown(self, how):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeSSLCtx:
+        def wrap_socket(self, sock, server_hostname=None):
+            return _FakeSock()
+
+    def fake_create_socks5_socket(proxy_host, proxy_port, target_host, target_port, timeout=30.0):
+        timeouts_seen.append(timeout)
+        return _FakeSock()
+
+    monkeypatch.setattr(pc, "create_socks5_socket", fake_create_socks5_socket)
+    monkeypatch.setattr(imaplib.IMAP4, "_connect", lambda self: None)
+
+    for ssl_enabled in (True, False):
+        client = object.__new__(pc.ProxiedIMAPClient)
+        client.host = "imap.gmail.com"
+        client.port = 993 if ssl_enabled else 143
+        client.ssl = ssl_enabled
+        client.ssl_context = _FakeSSLCtx() if ssl_enabled else None
+        client.proxy_host = "127.0.0.1"
+        client.proxy_port = 7897
+        client._timeout = SocketTimeout(connect=15.0, read=60.0)
+        imap_obj = client._create_IMAP4()
+        assert imap_obj is not None
+
+    assert timeouts_seen == [15.0, 15.0]
+    assert all(isinstance(t, float) for t in timeouts_seen)
+
+
+def test_runtime_health_path_honors_env_override(monkeypatch, tmp_path):
+    from one_mail_agg.config import Config
+    from one_mail_agg.main import _runtime_health_path
+
+    cfg = Config(
+        worker_base_url="https://example.workers.dev",
+        admin_token="tok",
+        accounts=[],
+        state_path=str(tmp_path / "sub" / "sync_state.json"),
+    )
+    monkeypatch.delenv("ONE_MAIL_RUNTIME_HEALTH_PATH", raising=False)
+    assert _runtime_health_path(cfg) == str(tmp_path / "sub" / "runtime-health.json")
+
+    override = str(tmp_path / "canonical-runtime-health.json")
+    monkeypatch.setenv("ONE_MAIL_RUNTIME_HEALTH_PATH", override)
+    assert _runtime_health_path(cfg) == override

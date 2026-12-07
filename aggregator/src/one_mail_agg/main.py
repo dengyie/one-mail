@@ -313,6 +313,7 @@ def _poll_pass(config, state, now: float | None = None,
         accounts, user_account_ids = get_merged_accounts(config, state, quota_gate=quota_gate)
     else:
         accounts, user_account_ids = get_merged_accounts(config, state)
+    _write_runtime_health(config, len(accounts))
 
     # 1. 保证 IMAP 账号的 IDLE 监听线程就绪（秒级实时推送）
     if _ensure_idle_workers_accepts_quota_gate(ensure_idle_workers):

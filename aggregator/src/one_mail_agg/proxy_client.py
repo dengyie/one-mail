@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import socket
 import ssl
@@ -207,6 +208,18 @@ def create_socks5_socket(
         raise
 
 
+def _extract_connect_timeout(timeout, default: float = 30.0) -> float:
+    """Extract a positive finite connect timeout from a number or imapclient.SocketTimeout."""
+    raw = getattr(timeout, "connect", timeout)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
 class SOCKS5IMAP4(imaplib.IMAP4):
     """支持走 SOCKS5 代理的明文 IMAP4 客户端（用于非 SSL/STARTTLS 端口）。"""
 
@@ -215,7 +228,7 @@ class SOCKS5IMAP4(imaplib.IMAP4):
 
     def _create_socket(self, timeout=None):
         host, port = (self.proxy_host, self.proxy_port) if self.proxy_host else get_socks5_proxy()
-        effective_timeout = float(timeout) if timeout is not None else 30.0
+        effective_timeout = _extract_connect_timeout(timeout)
         return create_socks5_socket(
             host,
             port,
@@ -233,7 +246,7 @@ class SOCKS5IMAP4_SSL(imaplib.IMAP4_SSL):
 
     def _create_socket(self, timeout=None):
         host, port = (self.proxy_host, self.proxy_port) if self.proxy_host else get_socks5_proxy()
-        effective_timeout = float(timeout) if timeout is not None else 30.0
+        effective_timeout = _extract_connect_timeout(timeout)
         raw_sock = create_socks5_socket(
             host,
             port,
@@ -255,18 +268,19 @@ class ProxiedIMAPClient(IMAPClient):
         super().__init__(*args, **kwargs)
 
     def _create_IMAP4(self):
+        connect_timeout = _extract_connect_timeout(self._timeout)
         if not self.ssl:
             class _CustomPlainSOCKS5(SOCKS5IMAP4):
                 proxy_host = self.proxy_host
                 proxy_port = self.proxy_port
 
-            return _CustomPlainSOCKS5(self.host, self.port, timeout=self._timeout)
+            return _CustomPlainSOCKS5(self.host, self.port, timeout=connect_timeout)
 
         class _CustomSOCKS5(SOCKS5IMAP4_SSL):
             proxy_host = self.proxy_host
             proxy_port = self.proxy_port
 
-        return _CustomSOCKS5(self.host, self.port, ssl_context=self.ssl_context, timeout=self._timeout)
+        return _CustomSOCKS5(self.host, self.port, ssl_context=self.ssl_context, timeout=connect_timeout)
 
 
 def create_imap_client(

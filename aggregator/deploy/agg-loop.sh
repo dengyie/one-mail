@@ -28,6 +28,8 @@ export no_proxy="${no_proxy-$NO_PROXY}"
 # Overseas IMAP/SMTP egress (Gmail/Outlook) rides the local SOCKS5 proxy.
 # Respect explicit empty/direct opt-out via `${VAR-default}`.
 export ONE_MAIL_SOCKS5_PROXY="${ONE_MAIL_SOCKS5_PROXY-127.0.0.1:7897}"
+# Canonical readiness file path polled by deploy/verify-deploy.sh (independent of cwd/state_path).
+export ONE_MAIL_RUNTIME_HEALTH_PATH="${ONE_MAIL_RUNTIME_HEALTH_PATH:-/opt/one-mail-agg/runtime-health.json}"
 
 # Startup local proxy TCP probe: if a loopback HTTP(S)_PROXY port is configured
 # but not accepting connections, clear HTTP(S)_PROXY so direct egress works.
