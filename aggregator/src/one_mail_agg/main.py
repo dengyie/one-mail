@@ -66,6 +66,7 @@ _user_accounts_loaded: bool = False
 _user_accounts_consecutive_errors: int = 0
 _user_accounts_last_error: str | None = None
 _POLL_STATUS_SENT: dict[str, tuple[str | None, float]] = {}
+_SEEN_DUPLICATE_KEYS: set[tuple[str, tuple]] = set()
 
 
 def _clear_user_accounts_cache() -> None:
@@ -77,6 +78,7 @@ def _clear_user_accounts_cache() -> None:
     _user_accounts_consecutive_errors = 0
     _user_accounts_last_error = None
     _POLL_STATUS_SENT.clear()
+    _SEEN_DUPLICATE_KEYS.clear()
 
 
 def _canonical_collision_host(host: str) -> str:
@@ -167,8 +169,10 @@ def get_merged_accounts(config, state, *, quota_gate: D1QuotaGate | None = None)
 
         key = collision_key(ua)
         if ua.id in seen_ids or key in seen:
-            log.warning("skip duplicate user account id=%s user=%s (host=%s already active)",
-                        ua.id, ua.username, ua.host)
+            dup_key = (ua.id, key)
+            log_fn = log.debug if dup_key in _SEEN_DUPLICATE_KEYS else log.warning
+            _SEEN_DUPLICATE_KEYS.add(dup_key)
+            log_fn("skip duplicate user account id=%s user=%s (host=%s already active)", ua.id, ua.username, ua.host)
             continue
         accounts.append(ua)
         seen.add(key)

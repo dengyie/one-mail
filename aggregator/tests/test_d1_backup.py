@@ -485,3 +485,46 @@ def test_read_token_refuses_group_or_world_readable_files(tmp_path):
         d1b._read_token(write_token(tmp_path, mode=0o644))
     assert caught.value.code == "token_file_permissions"
     assert d1b._read_token(write_token(tmp_path, mode=0o400)) == TOKEN
+
+
+def test_run_forever_preserves_retry_at_before_next_scheduled_run(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    tz = timezone.utc
+    start = datetime(2026, 12, 7, 1, 0, tzinfo=tz)
+    retry_at_1 = start + timedelta(seconds=d1b.RETRY_SECONDS)  # 01:15
+    retry_at_early = start + timedelta(seconds=100)  # triggered when clock checked at 01:00 -> failed -> retry at 01:15 -> wake at 01:01 (before retry_at)
+    del retry_at_early
+
+    # Simulate: t0=01:00 fails -> retry_at=01:15, sleep(900)
+    # spurious wakeup at t1=01:05 (needs_today is True, now < retry_at) -> should sleep until 01:15 (600s), NOT tomorrow!
+    times = iter([
+        datetime(2026, 12, 7, 1, 0, tzinfo=tz),
+        datetime(2026, 12, 7, 1, 0, tzinfo=tz),
+        datetime(2026, 12, 7, 1, 0, tzinfo=tz),
+        datetime(2026, 12, 7, 1, 5, tzinfo=tz),
+        datetime(2026, 12, 7, 1, 5, tzinfo=tz),
+    ])
+    sleeps = []
+
+    class _StopLoop(BaseException):
+        pass
+
+    def fake_sleep(sec):
+        sleeps.append(sec)
+        if len(sleeps) >= 2:
+            raise _StopLoop()
+
+    settings = d1b.BackupSettings(
+        account_id=ACCOUNT, database_id=DATABASE, root=tmp_path / "backups",
+        token=TOKEN, hour=3, minute=0,
+    )
+    (tmp_path / "backups" / "daily").mkdir(parents=True, exist_ok=True)
+    fake_sess = type("S", (), {"post": lambda *a, **k: (_ for _ in ()).throw(d1b.BackupError("boom")), "close": lambda self: None})()
+
+    with pytest.raises(_StopLoop):
+        d1b.run_forever(settings, session_factory=lambda: fake_sess, clock=lambda: next(times), sleep=fake_sleep)
+
+    # Second sleep should target retry_at (01:30 - 01:05 = 1500s), not next_run_at(03:00 -> 6900s)!
+    assert sleeps[0] == pytest.approx(float(d1b.RETRY_SECONDS), abs=5.0)
+    assert sleeps[1] == pytest.approx(float(d1b.RETRY_SECONDS) - 300.0, abs=5.0)

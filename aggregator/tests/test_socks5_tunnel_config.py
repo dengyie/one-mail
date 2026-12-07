@@ -276,3 +276,51 @@ def test_runtime_health_path_honors_env_override(monkeypatch, tmp_path):
     override = str(tmp_path / "canonical-runtime-health.json")
     monkeypatch.setenv("ONE_MAIL_RUNTIME_HEALTH_PATH", override)
     assert _runtime_health_path(cfg) == override
+
+
+def test_is_socks5_proxy_disabled_when_empty_string(monkeypatch):
+    from one_mail_agg.proxy_client import is_socks5_proxy_disabled
+
+    monkeypatch.delenv(SOCKS5_PROXY_ENV, raising=False)
+    assert is_socks5_proxy_disabled() is False
+    monkeypatch.setenv(SOCKS5_PROXY_ENV, "")
+    assert is_socks5_proxy_disabled() is True
+
+
+def test_create_socks5_socket_static_overseas_domain_vs_pinned_custom_ip(monkeypatch):
+    import one_mail_agg.proxy_client as pc
+
+    sent_packets = []
+
+    class _FakeSock:
+        def sendall(self, data):
+            sent_packets.append(bytes(data))
+
+        def recv(self, n):
+            # Method selection (05 00) then CONNECT reply IPv4 (05 00 00 01 + 6 bytes)
+            if len(sent_packets) == 1:
+                return b"\x05\x00"[:n]
+            return b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00"[:n]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: _FakeSock())
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+
+    pc.create_socks5_socket("127.0.0.1", 1080, "imap.gmail.com", 993)
+    assert sent_packets[1][:4] == b"\x05\x01\x00\x03"
+
+    sent_packets.clear()
+    pc.create_socks5_socket("127.0.0.1", 1080, "mail.custom-overseas.org", 993)
+    assert sent_packets[1][:4] == b"\x05\x01\x00\x01"
+
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))],
+    )
+    with pytest.raises(ValueError, match="non-public"):
+        pc.create_socks5_socket("127.0.0.1", 1080, "evil.example.org", 993)

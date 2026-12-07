@@ -102,7 +102,7 @@ jobs:
       # imported as `scripts.smoke_log_checks`.
       - name: Run repository Python tests
         run: |
-          python -m pip install --quiet pytest
+          python -m pip install --quiet pytest -r smtp_proxy_server/requirements.txt
           python -m pytest tests/ -q
 
       - name: Prepare Frontend env
@@ -116,10 +116,10 @@ jobs:
           echo "VITE_API_BASE=https://mail-api.mangoqwq.com" > .env.pages
           echo "VITE_API_BASE=https://mail-api.mangoqwq.com" > .env.production
 
-      - name: Build Frontend (Production & Pages)
+      - name: Build Frontend (Pages & Production)
         run: |
-          pnpm --filter @one-mail/frontend build
           pnpm --filter @one-mail/frontend build:pages
+          pnpm --filter @one-mail/frontend build
 
       - name: Pack Frontend dist
         if: github.ref == 'refs/heads/main'
@@ -237,9 +237,25 @@ jobs:
             fi
           }
           trap cleanup_remote_stage EXIT
-          scp -O -P "$PORT" -o StrictHostKeyChecking=yes /tmp/one-mail-fe-dist.tgz "$USER@$LH_SSH_HOST:$REMOTE_STAGE/frontend.tgz"
-          scp -O -P "$PORT" -o StrictHostKeyChecking=yes deploy/nginx/one-mail-frontend.conf "$USER@$LH_SSH_HOST:$REMOTE_STAGE/one-mail-frontend.conf"
-          scp -O -P "$PORT" -o StrictHostKeyChecking=yes deploy/pxed-local-config.sh "$USER@$LH_SSH_HOST:$REMOTE_STAGE/pxed-local-config.sh"
+          remote_scp() {
+            local src="$1" dst="$2" attempt out
+            for attempt in 1 2 3 4; do
+              if out=$(scp -O -P "$PORT" -o StrictHostKeyChecking=yes "$src" "$dst" 2>&1); then
+                return 0
+              fi
+              if ! printf '%s' "$out" | grep -qE 'kex_exchange_identification|Connection reset|Connection closed'; then
+                printf '%s\n' "$out" >&2
+                return 1
+              fi
+              echo "SCP attempt $attempt hit a reset handshake; retrying in $((attempt * 5))s" >&2
+              sleep $((attempt * 5))
+            done
+            printf '%s\n' "$out" >&2
+            return 1
+          }
+          remote_scp /tmp/one-mail-fe-dist.tgz "$USER@$LH_SSH_HOST:$REMOTE_STAGE/frontend.tgz"
+          remote_scp deploy/nginx/one-mail-frontend.conf "$USER@$LH_SSH_HOST:$REMOTE_STAGE/one-mail-frontend.conf"
+          remote_scp deploy/pxed-local-config.sh "$USER@$LH_SSH_HOST:$REMOTE_STAGE/pxed-local-config.sh"
           ssh -p "$PORT" -o StrictHostKeyChecking=yes "$USER@$LH_SSH_HOST" "REMOTE_STAGE='$REMOTE_STAGE' bash -s" <<'REMOTE'
           set -euo pipefail
           source "$REMOTE_STAGE/pxed-local-config.sh"
@@ -256,6 +272,7 @@ jobs:
           exec 9>/tmp/one-mail-nginx-deploy.lock
           flock 9
           restore_previous() {
+            set +e
             rm -rf "$STAGE"
             if [ -d "$DIST_BACKUP" ]; then
               rm -rf "$DIST"

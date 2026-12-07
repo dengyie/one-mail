@@ -13,7 +13,7 @@ import socket
 from typing import Iterable
 
 from .config import AccountConfig
-from .proxy_client import is_overseas_imap_host, is_overseas_smtp_host, should_use_proxy
+from .proxy_client import is_static_overseas_host, should_use_proxy
 
 
 class UnsafeMailTargetError(ValueError):
@@ -127,19 +127,10 @@ def assert_public_mail_host(host: str, port: int, proxy_policy: str = "auto") ->
         raise UnsafeMailTargetError("mail target hostname is unsafe or non-public")
 
     if should_use_proxy(normalized, proxy_policy):
-        if not is_overseas_imap_host(normalized) and not is_overseas_smtp_host(normalized):
-            if port not in _STANDARD_MAIL_PORTS:
-                raise UnsafeMailTargetError(f"mail target port {port} is not allowed via proxy")
-            try:
-                for ip in _resolved_ips(normalized, port):
-                    if not _is_public_ip(ip):
-                        raise UnsafeMailTargetError(f"mail target resolved to non-public address {ip}")
-            except UnsafeMailTargetError as exc:
-                # 仅在本地无法解析该外部域名时放行标准邮件端口由代理侧解析；
-                # 若本地 DNS 可解析却命中内网地址则直接拒绝。
-                if not isinstance(exc.__cause__, socket.gaierror):
-                    raise
-        return
+        if is_static_overseas_host(normalized):
+            return
+        if port not in _STANDARD_MAIL_PORTS:
+            raise UnsafeMailTargetError(f"mail target port {port} is not allowed via proxy")
 
     for ip in _resolved_ips(normalized, port):
         if not _is_public_ip(ip):

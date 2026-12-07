@@ -5,6 +5,7 @@ services:
     #   context: .
     #   dockerfile: dockerfile
     container_name: "smtp_proxy_server"
+    restart: unless-stopped
     ports:
       - "8025:8025"
       - "11143:11143"
@@ -15,3 +16,9 @@ services:
     volumes:
       # Persists IMAP flags (e.g. \Seen) across container restarts
       - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket,os; p1=int(os.environ.get('port',8025)); p2=int(os.environ.get('imap_port',11143)); [socket.create_connection(('127.0.0.1', p), timeout=3).close() for p in (p1, p2)]"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

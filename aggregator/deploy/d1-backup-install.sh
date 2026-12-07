@@ -34,6 +34,7 @@ install_program() {
   install -m 0644 "$AGG/deploy/one-mail-d1-backup.service" "$UNIT_FILE"
   systemctl daemon-reload
   systemctl enable --now "$UNIT_NAME"
+  systemctl restart "$UNIT_NAME"
   echo "D1 backup unit installed and enabled"
 }
 

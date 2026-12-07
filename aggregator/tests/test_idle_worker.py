@@ -1029,3 +1029,37 @@ def test_is_idle_worker_degraded_during_cooldown(tmp_path, monkeypatch):
     # 冷却过期后恢复实时托管资格
     monkeypatch.setattr(idle_mod.time, "monotonic", lambda: 100.0 + idle_mod._IDLE_RETRY_COOLDOWN_SECONDS + 1)
     assert idle_mod.is_idle_worker_degraded(acc.id) is False
+
+
+def test_rt_rotation_does_not_restart_idle_worker_and_partial_folder_keeps_warning(tmp_path, monkeypatch):
+    from one_mail_agg import idle_helpers, token_store
+
+    a1 = AccountConfig(
+        id="oauth-idle-1", source="imap_outlook", host="outlook.office365.com", port=993,
+        username="u@outlook.com", password="", folders=["INBOX", "Junk"],
+        oauth={"provider": "msa", "client_id": "cid", "refresh_token": "rt-1"},
+    )
+    a1_rotated = AccountConfig(
+        id="oauth-idle-1", source="imap_outlook", host="outlook.office365.com", port=993,
+        username="u@outlook.com", password="", folders=["INBOX", "Junk"],
+        oauth={"provider": "msa", "client_id": "cid", "refresh_token": "rt-2"},
+    )
+    assert idle_helpers._worker_spec(a1) == idle_helpers._worker_spec(a1_rotated)
+    token_store._record_superseded_rt("oauth-idle-1", "rt-1", "rt-2")
+    assert idle_helpers._is_external_rt_change(a1_rotated, "rt-1") is False
+
+    a1_reauth = AccountConfig(
+        id="oauth-idle-1", source="imap_outlook", host="outlook.office365.com", port=993,
+        username="u@outlook.com", password="", folders=["INBOX", "Junk"],
+        oauth={"provider": "msa", "client_id": "cid", "refresh_token": "rt-reauth-external"},
+    )
+    assert idle_helpers._is_external_rt_change(a1_reauth, "rt-2") is True
+
+    kept = idle_helpers._effective_sync_warning(
+        None, ["INBOX"], ["INBOX", "Junk"], "folder sync failed this round: Junk"
+    )
+    assert kept == "folder sync failed this round: Junk"
+    cleared = idle_helpers._effective_sync_warning(
+        None, ["INBOX", "Junk"], ["INBOX", "Junk"], "folder sync failed this round: Junk"
+    )
+    assert cleared is None

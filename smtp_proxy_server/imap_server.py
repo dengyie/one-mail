@@ -9,6 +9,7 @@ from twisted.internet import protocol, reactor, defer, ssl, threads
 from twisted.cred import error as cred_error
 from twisted.cred.checkers import ICredentialsChecker, IUsernamePassword
 
+from auth_helper import is_jwt, login_with_jwt, login_with_password
 from config import settings
 from imap_http_client import BackendClient
 from imap_mailbox import SimpleMailbox
@@ -20,10 +21,14 @@ logging.basicConfig(level=logging.INFO)
 
 class SimpleIMAPServer(imap4.IMAP4Server):
     def __init__(self, context_factory=None):
-        chal = {
-            b"LOGIN": imap4.LOGINCredentials,
-            b"PLAIN": imap4.PLAINCredentials,
-        }
+        chal = (
+            None
+            if context_factory is not None
+            else {
+                b"LOGIN": imap4.LOGINCredentials,
+                b"PLAIN": imap4.PLAINCredentials,
+            }
+        )
         imap4.IMAP4Server.__init__(
             self, chal=chal, contextFactory=context_factory
         )
@@ -46,30 +51,23 @@ class SimpleIMAPServer(imap4.IMAP4Server):
         return False
 
     def do_FETCH(self, tag, messages, query, uid=0):
-        """Set ``\\Seen`` for non-peek fetches before delivering the response.
-
-        Twisted hands the parsed query to its own response builder and never
-        passes it to the mailbox, so the mailbox alone cannot tell a ``BODY[]``
-        from a ``BODY.PEEK[]``. Flag the messages here, before the FETCH
-        response is generated, so the flags the client receives are current.
-        """
+        """Set ``\\Seen`` for non-peek fetches using refreshed UID index."""
         if not query or not self._fetch_implies_seen(query):
             return imap4.IMAP4Server.do_FETCH(self, tag, messages, query, uid)
 
-        def _fetch(_):
-            return imap4.IMAP4Server.do_FETCH(self, tag, messages, query, uid)
+        @defer.inlineCallbacks
+        def _mark_and_fetch():
+            try:
+                refresh_fn = getattr(self.mbox, "_refresh_uid_index_if_stale", None)
+                if callable(refresh_fn):
+                    yield refresh_fn()
+                yield defer.maybeDeferred(self.mbox.store, messages, ["\\Seen"], 1, uid)
+            except Exception as exc:
+                _logger.warning("FETCH: could not set \\Seen: %s", exc)
+            res = yield defer.maybeDeferred(imap4.IMAP4Server.do_FETCH, self, tag, messages, query, uid)
+            return res
 
-        def _store_failed(failure):
-            # A failure to persist \Seen must not cost the client its mail.
-            _logger.warning("FETCH: could not set \\Seen: %s", failure.value)
-            return None
-
-        d = defer.maybeDeferred(
-            self.mbox.store, messages, ["\\Seen"], 1, uid
-        )
-        d.addErrback(_store_failed)
-        d.addCallback(_fetch)
-        return d
+        return _mark_and_fetch()
 
     def _cbSelectWork(self, mbox, cmdName, tag):
         """Override to add UIDNEXT in SELECT response (RFC 3501)."""
@@ -114,13 +112,24 @@ class Account(imap4.MemoryAccount):
         return True
 
     def listMailboxes(self, ref, wildcard):
-        """Only list INBOX and SENT, ignore client-created mailboxes."""
-        return [("INBOX", self.mailboxes["INBOX"]), ("SENT", self.mailboxes["SENT"])]
+        """List matching mailboxes among INBOX and SENT per RFC 3501 ref/wildcard."""
+        prefix = ref.upper() if isinstance(ref, str) else ""
+        pattern = wildcard or "*"
+        if prefix:
+            pattern = f"{prefix.rstrip('/')}/{pattern}" if not pattern.startswith("/") else f"{prefix.rstrip('/')}{pattern}"
+        regex = imap4.wildcardToRegexp(pattern, "/")
+        return [
+            (name, self.mailboxes[name])
+            for name in ("INBOX", "SENT")
+            if name in self.mailboxes and regex.match(name)
+        ]
 
     @defer.inlineCallbacks
     def select(self, name, readwrite=1):
         mbox = self.mailboxes.get(imap4._parseMbox(name.upper()))
         if mbox is not None:
+            if hasattr(mbox, "set_writeable"):
+                mbox.set_writeable(bool(readwrite))
             yield mbox._build_uid_index()
         return mbox
 
@@ -163,12 +172,14 @@ class CustomChecker:
     @staticmethod
     def _is_jwt(token: str) -> bool:
         """Check if token looks like a JWT (eyJ... with 3 dot-separated parts)."""
-        parts = token.split(".")
-        return len(parts) == 3 and parts[0].startswith("eyJ")
+        return is_jwt(token)
 
     def requestAvatarId(self, credentials):
-        username = credentials.username.decode()
-        password = credentials.password.decode()
+        try:
+            username = credentials.username.decode("utf-8")
+            password = credentials.password.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return defer.fail(cred_error.UnauthorizedLogin(f"invalid credentials encoding: {exc}"))
 
         if self._is_jwt(password):
             _logger.info("Login via JWT token")
@@ -182,49 +193,26 @@ class CustomChecker:
     @staticmethod
     def _login_with_jwt(username: str, token: str) -> str:
         """Verify JWT with the backend and derive authoritative mailbox identity."""
-        res = httpx.get(
-            f"{settings.proxy_url}/api/settings",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "x-custom-auth": settings.basic_password,
-            },
-            timeout=settings.imap_http_timeout,
-        )
-        if res.status_code != 200:
-            raise cred_error.UnauthorizedLogin(f"jwt verification failed: {res.status_code}")
-        data = res.json() if res.content else {}
-        verified_address = str((data or {}).get("address") or "").strip()
-        if not verified_address:
-            raise cred_error.UnauthorizedLogin("jwt verification returned no address")
-        if username and verified_address.lower() != username.strip().lower():
-            raise cred_error.UnauthorizedLogin("jwt address does not match username")
+        try:
+            verified_address, verified_token = login_with_jwt(username, token)
+        except ValueError as exc:
+            raise cred_error.UnauthorizedLogin(str(exc)) from exc
         return json.dumps({
             "username": verified_address,
-            "password": token,
+            "password": verified_token,
         })
 
     @staticmethod
     def _login_with_password(username: str, password: str) -> str:
         """Exchange address+password for a JWT via backend."""
-        res = httpx.post(
-            f"{settings.proxy_url}/api/address_login",
-            json={"email": username, "password": password},
-            headers={
-                "x-custom-auth": settings.basic_password,
-                "Content-Type": "application/json",
-            },
-            timeout=settings.imap_http_timeout,
-        )
-        if res.status_code == 200:
-            body = res.json()
-            jwt = body.get("jwt")
-            if jwt:
-                resolved_addr = str(body.get("address") or username).strip()
-                return json.dumps({
-                    "username": resolved_addr,
-                    "password": jwt,
-                })
-        raise cred_error.UnauthorizedLogin(f"address_login failed: {res.status_code}")
+        try:
+            resolved_addr, jwt = login_with_password(username, password)
+        except ValueError as exc:
+            raise cred_error.UnauthorizedLogin(str(exc)) from exc
+        return json.dumps({
+            "username": resolved_addr,
+            "password": jwt,
+        })
 
 
 def start_imap_server():

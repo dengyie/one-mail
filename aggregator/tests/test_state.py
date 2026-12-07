@@ -235,3 +235,24 @@ def test_advisory_file_lock_propagates_save_oserror_without_double_yield(tmp_pat
         with s._lock:
             s._save_locked()
     assert flock_calls == [_FakeFcntl.LOCK_EX, _FakeFcntl.LOCK_UN]
+
+
+def test_record_success_debounces_healthy_disk_writes_and_persists_recovery(tmp_path, monkeypatch):
+    import json
+    p = tmp_path / "st.json"
+    s = SyncState(str(p))
+    s.record_success("acc", now=1000.0)
+    s.record_success("acc", now=1010.0)  # < 60s healthy tick: buffered in memory
+    disk_data = json.loads(p.read_text(encoding="utf-8"))
+    assert disk_data["per_account"]["acc"]["last_sync_at"] == 1000.0
+    assert s.get_error_state("acc")["last_sync_at"] == 1010.0
+
+    s.record_success("acc", now=1065.0)  # >= 60s elapsed -> persisted
+    disk_data = json.loads(p.read_text(encoding="utf-8"))
+    assert disk_data["per_account"]["acc"]["last_sync_at"] == 1065.0
+
+    s.record_error("acc", "err", "conn")
+    s.record_success("acc", now=1070.0)  # cleared error -> immediate persist
+    disk_data = json.loads(p.read_text(encoding="utf-8"))
+    assert disk_data["per_account"]["acc"]["last_sync_at"] == 1070.0
+    assert "last_error" not in disk_data["per_account"]["acc"]

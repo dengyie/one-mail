@@ -177,19 +177,20 @@ def download_dump(session, url: str, target: Path, *,
         with session.get(url, stream=True, timeout=timeout, allow_redirects=False) as response:
             if response.status_code != 200:
                 raise BackupError("download_failed", f"HTTP {response.status_code}")
-            with part.open("wb") as raw_file, gzip.GzipFile(
-                fileobj=raw_file, mode="wb", compresslevel=GZIP_LEVEL, mtime=0
-            ) as zipped:
-                for chunk in response.iter_content(DOWNLOAD_CHUNK_BYTES):
-                    if not chunk:
-                        continue
-                    raw_bytes += len(chunk)
-                    if raw_bytes > MAX_DUMP_BYTES:
-                        raise BackupError("dump_too_large", f">{MAX_DUMP_BYTES} bytes")
-                    if len(head) < 16:
-                        head += chunk[:16 - len(head)]
-                    zipped.write(chunk)
-                zipped.flush()
+            with part.open("wb") as raw_file:
+                with gzip.GzipFile(
+                    fileobj=raw_file, mode="wb", compresslevel=GZIP_LEVEL, mtime=0
+                ) as zipped:
+                    for chunk in response.iter_content(DOWNLOAD_CHUNK_BYTES):
+                        if not chunk:
+                            continue
+                        raw_bytes += len(chunk)
+                        if raw_bytes > MAX_DUMP_BYTES:
+                            raise BackupError("dump_too_large", f">{MAX_DUMP_BYTES} bytes")
+                        if len(head) < 16:
+                            head += chunk[:16 - len(head)]
+                        zipped.write(chunk)
+                    zipped.flush()
                 raw_file.flush()
                 os.fsync(raw_file.fileno())
         _require_sql(head, raw_bytes)
@@ -324,7 +325,11 @@ def run_forever(settings: BackupSettings, *, session_factory=new_session,
                 retry_at = clock() + timedelta(seconds=RETRY_SECONDS)
                 target = retry_at
         else:
-            target = next_run_at(now, settings.hour, settings.minute)
+            scheduled = next_run_at(now, settings.hour, settings.minute)
+            if needs_today(settings, now) and retry_at is not None and retry_at > now:
+                target = min(retry_at, scheduled)
+            else:
+                target = scheduled
         delay = max(1.0, (target - clock()).total_seconds())
         log.info("next D1 backup attempt in %d s", int(delay))
         sleep(delay)

@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import math
 import os
@@ -34,8 +35,11 @@ _SOCKS5_OPT_OUT_VALUES = frozenset({"direct", "none", "off"})
 
 
 def is_socks5_proxy_disabled() -> bool:
-    """Return True when ONE_MAIL_SOCKS5_PROXY explicitly opts out (direct/none/off)."""
-    return os.environ.get(SOCKS5_PROXY_ENV, "").strip().lower() in _SOCKS5_OPT_OUT_VALUES
+    """Return True when ONE_MAIL_SOCKS5_PROXY explicitly opts out (direct/none/off/empty)."""
+    if SOCKS5_PROXY_ENV not in os.environ:
+        return False
+    val = os.environ[SOCKS5_PROXY_ENV].strip().lower()
+    return val == "" or val in _SOCKS5_OPT_OUT_VALUES
 
 
 def get_socks5_proxy() -> tuple[str, int]:
@@ -104,6 +108,16 @@ def record_proxy_fallback(host: str | None) -> None:
         _AUTO_PROXY_FALLBACK_CACHE.add(str(host).strip().lower())
 
 
+def is_static_overseas_host(host: str | None) -> bool:
+    h = str(host or "").strip().lower()
+    return (
+        h in OVERSEAS_IMAP_HOSTS
+        or h in OVERSEAS_SMTP_HOSTS
+        or h.endswith(".linux.do")
+        or h == "linux.do"
+    )
+
+
 def is_overseas_imap_host(host: str | None) -> bool:
     h = str(host or "").strip().lower()
     return h in OVERSEAS_IMAP_HOSTS or h.endswith(".linux.do") or h == "linux.do" or h in _AUTO_PROXY_FALLBACK_CACHE
@@ -158,6 +172,42 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+_DOC_NET_V6 = ipaddress.ip_network("2001:db8::/32")
+_TEREDO_IETF_V6 = ipaddress.ip_network("2001::/23")
+
+
+def _is_public_socks_ip(ip: ipaddress._BaseAddress) -> bool:
+    if ip.version == 4:
+        return ip.is_global
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved or ip.is_link_local:
+        return False
+    if ip in ipaddress.ip_network("fc00::/7") or ip in _DOC_NET_V6:
+        return False
+    return ip.is_global or (ip in _TEREDO_IETF_V6)
+
+
+def _resolve_pinned_socks_ip(target_host: str, target_port: int) -> ipaddress._BaseAddress:
+    candidate = target_host.strip().strip("[]").rstrip(".")
+    try:
+        literal = ipaddress.ip_address(candidate)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not _is_public_socks_ip(literal):
+            raise ValueError(f"SOCKS5 target {target_host!r} is non-public")
+        return literal
+    infos = socket.getaddrinfo(target_host, target_port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"SOCKS5 target {target_host!r} did not resolve")
+    resolved: list[ipaddress._BaseAddress] = []
+    for _fam, _st, _proto, _cn, sockaddr in infos:
+        ip = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
+        if not _is_public_socks_ip(ip):
+            raise ValueError(f"SOCKS5 target {target_host!r} resolved to non-public address {ip}")
+        resolved.append(ip)
+    return resolved[0]
+
+
 def create_socks5_socket(
     proxy_host: str,
     proxy_port: int,
@@ -165,24 +215,31 @@ def create_socks5_socket(
     target_port: int,
     timeout: float = 30.0,
 ) -> socket.socket:
-    """创建经由 SOCKS5 代理建立的底层 TCP socket（支持域名端解析）。"""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        if isinstance(timeout, (int, float)):
-            s.settimeout(timeout)
-        s.connect((proxy_host, proxy_port))
+    """创建经由 SOCKS5 代理建立的底层 TCP socket。
 
+    静态允许清单中的海外邮箱域名使用 ATYP=0x03（远端解析以绕过本地 DNS 污染），
+    其余域名必须本地解析并校验为公网 IP 后以 ATYP=0x01/0x04 固定数值 IP 建连。
+    """
+    if is_static_overseas_host(target_host):
+        target_bytes = target_host.encode("utf-8")
+        if len(target_bytes) > 255:
+            raise ValueError(f"target host too long for SOCKS5: {target_host!r}")
+        addr_payload = b"\x03" + bytes([len(target_bytes)]) + target_bytes
+    else:
+        pinned_ip = _resolve_pinned_socks_ip(target_host, target_port)
+        addr_payload = (b"\x01" if pinned_ip.version == 4 else b"\x04") + pinned_ip.packed
+
+    connect_timeout = timeout if isinstance(timeout, (int, float)) else 30.0
+    s = socket.create_connection((proxy_host, proxy_port), timeout=connect_timeout)
+    try:
         # 1. 协商版本与认证方法：无密码
         s.sendall(b"\x05\x01\x00")
         resp = _recv_exact(s, 2)
         if resp[0] != 5 or resp[1] != 0:
             raise ConnectionError(f"SOCKS5 proxy {proxy_host}:{proxy_port} handshake failed: {resp!r}")
 
-        # 2. 发起 CONNECT 请求（使用域名 0x03 避免本地 DNS 污染）
-        target_bytes = target_host.encode("utf-8")
-        if len(target_bytes) > 255:
-            raise ValueError(f"target host too long for SOCKS5: {target_host!r}")
-        req = b"\x05\x01\x00\x03" + bytes([len(target_bytes)]) + target_bytes + target_port.to_bytes(2, "big")
+        # 2. 发起 CONNECT 请求
+        req = b"\x05\x01\x00" + addr_payload + target_port.to_bytes(2, "big")
         s.sendall(req)
 
         # 3. 完整读取 SOCKS5 回包（兼容 IPv4 0x01 / Domain 0x03 / IPv6 0x04）
@@ -254,7 +311,14 @@ class SOCKS5IMAP4_SSL(imaplib.IMAP4_SSL):
             self.port,
             timeout=effective_timeout,
         )
-        return self.ssl_context.wrap_socket(raw_sock, server_hostname=self.host)
+        try:
+            return self.ssl_context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
 
 
 class ProxiedIMAPClient(IMAPClient):

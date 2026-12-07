@@ -209,3 +209,16 @@ def test_pop3_missing_list_size_treated_as_oversize(tmp_path):
     # num2 的 size 缺失 → 按超上限保守跳过并标记 seen
     assert [m.uidl for m in got] == ["UL-1"]
     assert "UL-2" in st.get_pop3_seen("163-main", "INBOX")
+
+
+def test_pop3_over_2000_live_messages_stops_at_seen_anchor(tmp_path):
+    """POP3 收件箱超过 POP3_SEEN_MAX=2000 封时，从最新往回扫到 seen 锚点即停，不重拉旧信。"""
+    st = SyncState(str(tmp_path / "st.json"))
+    msgs = [(f"UL-{i}", _raw(f"s-{i}"), 50) for i in range(1, 2051)]
+    # Only the most recent 2000 are retained in FIFO seen state (UL-51..UL-2050); UL-1..UL-50 aged out
+    st.add_pop3_seen_many("163-main", "INBOX", [f"UL-{i}" for i in range(1, 2051)])
+    # Now one brand-new mail UL-2051 arrives
+    msgs.append(("UL-2051", _raw("brand-new"), 50))
+    conn = FakePOP3(msgs)
+    got = fetch_new_pop3_messages(conn, _acc(), "INBOX", st)
+    assert [m.uidl for m in got] == ["UL-2051"]

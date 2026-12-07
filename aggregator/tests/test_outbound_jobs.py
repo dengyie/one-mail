@@ -411,3 +411,39 @@ def test_outbound_claim_raises_after_retry_budget_exhausted(monkeypatch):
     with pytest.raises(outbound.requests.exceptions.ProxyError):
         outbound.claim_outbound_jobs(_config(), limit=5)
     assert len(calls) == 2
+
+
+def test_execute_outbound_lease_reserve_20s_and_attempts_sets_retry_flag(monkeypatch):
+    import time
+    account = _account()
+    cfg = _config([account])
+    nearly_expired = int((time.time() + 10.0) * 1000)
+    with pytest.raises(outbound.OutboundOutcomeUnknown, match="nearly expired"):
+        outbound.execute_outbound(cfg, account, _job(attempts=1), lease_until_ms=nearly_expired)
+
+    seen_payloads = []
+    monkeypatch.setattr(
+        outbound, "send_with_reconcile",
+        lambda acc, payload, c: seen_payloads.append(payload) or "pid-1",
+    )
+    ok_lease = int((time.time() + 60.0) * 1000)
+    outbound.execute_outbound(cfg, account, _job(attempts=2), lease_until_ms=ok_lease)
+    assert seen_payloads[0].get("_is_retry") is True
+
+
+def test_process_outbound_transient_dns_is_retried(monkeypatch):
+    from one_mail_agg.network_guard import UnsafeMailTargetError
+
+    account = _account()
+    account.user_managed = True
+    cfg = _config([account])
+    monkeypatch.setattr(outbound, "claim_outbound_jobs", lambda config, limit=20: ("lease-1", [_job()]))
+    monkeypatch.setattr(
+        outbound, "assert_public_user_account",
+        lambda _a: (_ for _ in ()).throw(UnsafeMailTargetError("dns timeout", transient_dns=True)),
+    )
+    reports = []
+    monkeypatch.setattr(outbound, "report_outbound_result", lambda *a, **kw: reports.append((a, kw)))
+    res = outbound.process_outbound_jobs(cfg)
+    assert res["retried"] == 1
+    assert reports[0][0][3] == "retry"

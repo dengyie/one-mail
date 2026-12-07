@@ -11,6 +11,7 @@ from typing import NamedTuple
 import requests
 
 from .config import AccountConfig
+from .transport_retry import DIRECT_PROXIES
 
 log = logging.getLogger("one-mail-agg")
 
@@ -19,7 +20,7 @@ AGENTLY_API_BASE = "https://api.agent.qq.com"
 AGENTLY_TOKEN_URL = "https://auth.agent.qq.com/oauth/token"
 _AGENTLY_PAGE_LIMIT = 50
 _MAX_AGENTLY_MESSAGE_SCAN = 5000
-_AGENTLY_DIRECT_PROXIES = {"http": None, "https": None}
+_AGENTLY_DIRECT_PROXIES = DIRECT_PROXIES
 
 _BODY_FORMAT_PLAIN = "PLAIN"
 _BODY_FORMAT_HTML = "HTML"

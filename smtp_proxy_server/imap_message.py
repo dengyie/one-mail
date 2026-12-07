@@ -1,5 +1,6 @@
 from io import BytesIO
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from twisted.mail import imap4
 from zope.interface import implementer
@@ -113,7 +114,16 @@ class SimpleMessage:
             dt = parse_created_at(self._created_at)
             if dt:
                 return format_imap_date(dt)
-        return self.email.headers.get("Date", "Mon, 1 Jan 1900 00:00:00 +0000")
+        raw_date = self.email.headers.get("Date")
+        if raw_date:
+            try:
+                dt = parsedate_to_datetime(str(raw_date))
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone(timezone.utc)
+                return format_imap_date(dt)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return "01-Jan-1970 00:00:00 +0000"
 
     # IMessageFile
     def open(self):

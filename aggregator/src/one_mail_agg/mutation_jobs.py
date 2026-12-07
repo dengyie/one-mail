@@ -49,7 +49,7 @@ from .token_store import (
     redemption_lock,
     refresh_rt_from_config,
 )
-from .transport_retry import DIRECT_PROXIES, call_with_transport_retry, run_with_proxy_fallback
+from .transport_retry import DIRECT_PROXIES, call_with_transport_retry, request_with_proxy_fallback, run_with_proxy_fallback
 
 log = logging.getLogger("one-mail-agg")
 
@@ -325,7 +325,8 @@ def _apply_graph_mutation(config: Config, account: AccountConfig, job: dict) -> 
 
     if operation == "set_read":
         body = {"isRead": desired}
-        response = requests.patch(
+        response = request_with_proxy_fallback(
+            requests.patch,
             f"https://graph.microsoft.com/v1.0/me/messages/{encoded_id}",
             headers=headers,
             json=body,
@@ -335,7 +336,8 @@ def _apply_graph_mutation(config: Config, account: AccountConfig, job: dict) -> 
         return None
     if operation == "set_starred":
         body = {"flag": {"flagStatus": "flagged" if desired else "notFlagged"}}
-        response = requests.patch(
+        response = request_with_proxy_fallback(
+            requests.patch,
             f"https://graph.microsoft.com/v1.0/me/messages/{encoded_id}",
             headers=headers,
             json=body,
@@ -354,7 +356,8 @@ def _apply_graph_mutation(config: Config, account: AccountConfig, job: dict) -> 
         # avoid issuing a second move.
         if max(1, int(job.get("attempts") or 1)) > 1:
             try:
-                current = requests.get(
+                current = request_with_proxy_fallback(
+                    requests.get,
                     f"https://graph.microsoft.com/v1.0/me/messages/{encoded_id}?$select=id,parentFolderId",
                     headers=headers,
                     timeout=30,
@@ -382,7 +385,8 @@ def _apply_graph_mutation(config: Config, account: AccountConfig, job: dict) -> 
             except (ValueError, MutationIdentityError) as error:
                 raise MutationOutcomeUnknown(f"Graph MOVE outcome is unknown: {error}") from error
 
-        response = requests.post(
+        response = request_with_proxy_fallback(
+            requests.post,
             f"https://graph.microsoft.com/v1.0/me/messages/{encoded_id}/move",
             headers=headers,
             json={"destinationId": target_folder_id},
@@ -400,7 +404,8 @@ def _apply_graph_mutation(config: Config, account: AccountConfig, job: dict) -> 
             # safe terminal failure that lets later stale-identity jobs run.
             raise MutationOutcomeUnknown(f"Graph MOVE outcome is unknown: {error}") from error
     if operation == "delete":
-        response = requests.delete(
+        response = request_with_proxy_fallback(
+            requests.delete,
             f"https://graph.microsoft.com/v1.0/me/messages/{encoded_id}",
             headers=headers,
             timeout=30,
@@ -517,8 +522,14 @@ def process_mutation_jobs(config: Config, *, limit: int = CLAIM_LIMIT) -> dict:
                         report["projection"] = execute_mutation(config, account, job)
                     except MutationUnsupported as error:
                         status, report = "unsupported", {"error": str(error)}
-                    except (MutationIdentityError, UnsafeMailTargetError) as error:
+                    except MutationIdentityError as error:
                         status, report = "failed", {"error": str(error)}
+                    except UnsafeMailTargetError as error:
+                        if getattr(error, "transient_dns", False):
+                            status = "retry"
+                            report = {"error": str(error), "retry_after_ms": queue_retry_backoff_ms(job)}
+                        else:
+                            status, report = "failed", {"error": str(error)}
                     except Exception as error:
                         status, report = "failed", {"error": str(error)}
                         if _retryable(error):

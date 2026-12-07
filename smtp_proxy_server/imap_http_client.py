@@ -21,7 +21,7 @@ class BackendClient:
         self._client = httpx.Client(
             base_url=settings.proxy_url,
             headers={
-                "Authorization": f"Bearer {password}",
+                "Authorization": f"Bearer {self.password}",
                 "x-custom-auth": settings.basic_password,
                 "Content-Type": "application/json",
             },
@@ -55,8 +55,20 @@ class BackendClient:
         count = data.get("count") if offset == 0 else None
         return data["results"], count
 
+    def _sync_get_message(self, mailbox_name: str, msg_id: int) -> dict | None:
+        if mailbox_name != "INBOX":
+            return None
+        res = self._client.get(f"/api/mail/{msg_id}")
+        if res.status_code == 404:
+            return None
+        res.raise_for_status()
+        return res.json()
+
     def get_message_count(self, mailbox_name: str) -> defer.Deferred:
         return threads.deferToThread(self._sync_get_message_count, mailbox_name)
+
+    def get_message(self, mailbox_name: str, msg_id: int) -> defer.Deferred:
+        return threads.deferToThread(self._sync_get_message, mailbox_name, msg_id)
 
     def get_messages(
         self, mailbox_name: str, limit: int, offset: int

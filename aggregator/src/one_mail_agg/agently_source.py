@@ -464,6 +464,15 @@ def send_agently_with_reconcile(account: AccountConfig, payload: dict, config) -
     """Send an Agently outbound mail and reconcile an ambiguous outcome."""
     from .smtp_sender import OutboundOutcomeUnknown
 
+    if payload.get("_is_retry"):
+        try:
+            reconciled = reconcile_agently_sent(account, payload, config)
+        except Exception as error:
+            raise OutboundOutcomeUnknown(
+                f"agently pre-send reconciliation failed for {account.id}: {error}") from None
+        if reconciled is not None:
+            log.info("agently pre-send reconciled: account=%s message=%s", account.id, reconciled)
+            return reconciled
     try:
         return send_agently(account, payload, config)
     except OutboundOutcomeUnknown as original:

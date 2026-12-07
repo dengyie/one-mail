@@ -161,12 +161,14 @@ def _save_wal(path: str, entries: dict[str, dict[str, str]]) -> None:
             os.chmod(path, 0o600)
         except OSError:
             pass
-    except OSError:
+    except OSError as exc:
+        log.error("failed to save WAL refresh_token file %s: %s", path, exc)
         try:
             if os.path.exists(tmp):
                 os.unlink(tmp)
         except OSError:
             pass
+        raise
 
 
 def _record_wal_rt(config: Config | None, account_id: str, rt: str, *, prev_rt: str = "") -> None:
@@ -175,7 +177,11 @@ def _record_wal_rt(config: Config | None, account_id: str, rt: str, *, prev_rt: 
         return
     with _CONFIG_REWRITE_LOCK:
         entries = _load_wal(path)
-        entries[str(account_id)] = {"rt": rt, "prev_rt": prev_rt}
+        existing = entries.get(str(account_id))
+        effective_prev = prev_rt
+        if existing and prev_rt and existing.get("rt") == prev_rt and existing.get("prev_rt"):
+            effective_prev = existing["prev_rt"]
+        entries[str(account_id)] = {"rt": rt, "prev_rt": effective_prev}
         _save_wal(path, entries)
 
 
@@ -215,14 +221,22 @@ def flush_pending_rt_writebacks(config: Config | None, skip_account_id: str | No
             if not entry:
                 continue
             rt = entry["rt"]
+            wal_prev = entry.get("prev_rt") or None
             _WRITEBACK_OUTCOME.value = None
-            ok = report_refresh_token_to_worker(config.worker_base_url, config.admin_token, aid, rt)
+            try:
+                ok = report_refresh_token_to_worker(
+                    config.worker_base_url, config.admin_token, aid, rt,
+                    expected_prev_rt=wal_prev,
+                )
+            except TypeError:
+                ok = report_refresh_token_to_worker(config.worker_base_url, config.admin_token, aid, rt)
+            outcome = getattr(_WRITEBACK_OUTCOME, "value", None)
             if ok:
                 _clear_wal_rt(config, aid, expected_rt=rt)
                 flushed += 1
-            elif getattr(_WRITEBACK_OUTCOME, "value", None) == "gone":
+            elif outcome in ("gone", "rejected"):
                 _clear_wal_rt(config, aid, expected_rt=rt)
-            elif getattr(_WRITEBACK_OUTCOME, "value", None) == "transport":
+            elif outcome == "transport":
                 log.warning("aborting remaining WAL RT writebacks for this tick after Worker transport error")
                 break
     return flushed
@@ -321,39 +335,42 @@ def rewrite_config_refresh_token(config_path: str, account_id: str, new_refresh_
 
 
 def report_refresh_token_to_worker(worker_base_url: str, admin_token: str,
-                                   account_id: str, new_refresh_token: str) -> bool:
+                                   account_id: str, new_refresh_token: str,
+                                   *, expected_prev_rt: str | None = None) -> bool:
     """把轮换后的 refresh_token 回写 Worker（重加密落 D1）。返回是否成功。
 
     幂等回写：瞬时故障（网络异常 / HTTP 5xx，如 2026-11-12 03:10 的 Worker/D1
     500 窗口曾把 hotmail 账号误判为 connection lost）按 1s→3s 重试吸收；
-    404（账号已删）与其余 4xx 是终态，重试无意义。快速失败型故障最长 ~4s；
-    Worker 挂起（接受连接不响应）时含 3×10s 请求超时最长 ~34s，期间持有
-    _REDEMPTION_LOCK 会阻塞进程内其它 OAuth 兑换——正确性优先的已知取舍。
+    404（账号已删）与 409（Worker 已有更新的 RT）及其余非 408/429 4xx 是终态，重试无意义。
     """
     url = f"{worker_base_url}/admin/unified/mail_accounts/{account_id}/refresh_token"
     headers = {"x-admin-auth": admin_token}
+    body = {"refresh_token": new_refresh_token}
+    if expected_prev_rt:
+        body["expected_prev_rt"] = expected_prev_rt
     delay = 1.0
     had_transport_error = False
     for attempt in range(3):
         try:
             r = run_with_proxy_fallback(
-                lambda: requests.post(url, json={"refresh_token": new_refresh_token},
-                                      headers=headers, timeout=10),
-                lambda: requests.post(url, json={"refresh_token": new_refresh_token},
-                                      headers=headers, timeout=10, proxies=DIRECT_PROXIES),
+                lambda: requests.post(url, json=body, headers=headers, timeout=10),
+                lambda: requests.post(url, json=body, headers=headers, timeout=10, proxies=DIRECT_PROXIES),
             )
             if r.status_code == 200:
                 log.info("rotated refresh_token written back to Worker for account %s", account_id)
                 _WRITEBACK_OUTCOME.value = "ok"
                 return True
-            if r.status_code == 404:
-                log.info("refresh_token write-back skipped, account %s gone from Worker", account_id)
+            if r.status_code in (404, 409):
+                log.info("refresh_token write-back skipped for %s (HTTP %s)", account_id, r.status_code)
                 _WRITEBACK_OUTCOME.value = "gone"
                 return False
             log.warning("refresh_token write-back for %s failed (attempt %d/3): HTTP %s %s",
                         account_id, attempt + 1, r.status_code, r.text[:200])
             if r.status_code < 500:
-                _WRITEBACK_OUTCOME.value = "retryable"
+                if r.status_code in (408, 429):
+                    _WRITEBACK_OUTCOME.value = "retryable"
+                else:
+                    _WRITEBACK_OUTCOME.value = "rejected"
                 return False
         except Exception as e:
             if isinstance(e, TRANSPORT_ERRORS):
@@ -396,7 +413,7 @@ def persist_rotated_refresh_token(
             account.id,
             new_refresh_token,
         )
-        if getattr(_WRITEBACK_OUTCOME, "value", None) == "gone":
+        if getattr(_WRITEBACK_OUTCOME, "value", None) in ("gone", "rejected"):
             _clear_wal_rt(config, aid, expected_rt=new_refresh_token)
         if not ok:
             raise TokenPersistenceError(

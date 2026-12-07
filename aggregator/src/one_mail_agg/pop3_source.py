@@ -84,7 +84,15 @@ def fetch_new_pop3_messages(conn, account: AccountConfig, folder: str,
     if seen and uidls:
         state.prune_pop3_seen(account.id, folder, {uidl for _n, uidl in uidls})
         seen = state.get_pop3_seen(account.id, folder)
-    pending = [(n, uid) for n, uid in uidls if uid not in seen]
+    if seen:
+        pending_rev = []
+        for n, uid in reversed(uidls):
+            if uid in seen:
+                break
+            pending_rev.append((n, uid))
+        pending = list(reversed(pending_rev))
+    else:
+        pending = list(uidls)
     if not pending:
         return []
 

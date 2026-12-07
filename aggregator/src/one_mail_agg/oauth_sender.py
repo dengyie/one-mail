@@ -14,6 +14,7 @@ import base64
 import json
 import logging
 import re
+import smtplib
 import time
 import uuid
 from datetime import datetime
@@ -36,6 +37,8 @@ from .smtp_sender import (
     OutboundUnsupported,
     ReconcileError,
     build_outbound_mime,
+    classify_smtp_failures,
+    classify_smtp_refused,
     connect_smtp,
     connect_smtp as _STOCK_CONNECT_SMTP,
     reconcile_sent_folder,
@@ -46,6 +49,7 @@ from .token_store import (
     redemption_lock,
     refresh_rt_from_config,
 )
+from .transport_retry import request_with_proxy_fallback
 
 log = logging.getLogger("one-mail-agg")
 
@@ -140,14 +144,13 @@ def _send_smtp_xoauth(
         _xoauth2_auth(client, account.username, access_token)
         failures = client.send_message(msg, account.username, payload.get("to_addr") or "")
         if failures:
-            rejected = ", ".join(
-                f"{addr}: ({code}, {msg_.decode(errors='replace')})"
-                for addr, (code, msg_) in failures.items()
-            )
-            raise OutboundSendError(
-                f"{provider_label} SMTP send rejected for recipients: {rejected}")
+            raise classify_smtp_failures(failures, f"{provider_label} SMTP")
     except (OutboundIdentityError, OutboundSendError, OutboundOutcomeUnknown):
         raise
+    except (smtplib.SMTPAuthenticationError, smtplib.SMTPHeloError) as error:
+        raise OutboundIdentityError(f"{provider_label} SMTP auth/HELO failed for {account.id}: {error}") from error
+    except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError) as error:
+        raise classify_smtp_refused(account.id, error, f"{provider_label} SMTP") from error
     except OSError as error:
         raise OutboundOutcomeUnknown(
             f"{provider_label} SMTP transport lost for {account.id}: {error}") from error
@@ -194,7 +197,8 @@ def lookup_gmail_thread_id(access_token: str, message_id: str) -> str | None:
     if not query:
         return None
     try:
-        response = requests.get(
+        response = request_with_proxy_fallback(
+            requests.get,
             _GMAIL_LIST_URL,
             headers={"Authorization": f"Bearer {access_token}"},
             params={"q": query, "maxResults": 2, "includeSpamTrash": "true"},
@@ -242,23 +246,20 @@ def send_gmail_api(account: AccountConfig, payload: dict, config, access_token: 
         use_multipart = bool(payload.get("_attachment_blobs")) or len(mime_bytes) > _GMAIL_MULTIPART_THRESHOLD_BYTES
         if use_multipart:
             content_type, multipart_body = build_gmail_multipart_body(thread_id, mime_bytes)
-            response = requests.post(
+            response = request_with_proxy_fallback(
+                requests.post,
                 _GMAIL_UPLOAD_SEND_URL,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": content_type,
-                },
+                headers={"Authorization": f"Bearer {access_token}", "Content-Type": content_type},
                 data=multipart_body,
                 timeout=30,
             )
         else:
-            response = requests.post(
+            body_json = gmail_send_body(payload, mime=mime_bytes)
+            response = request_with_proxy_fallback(
+                requests.post,
                 _GMAIL_SEND_URL,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": "application/json",
-                },
-                json=gmail_send_body(payload, mime=mime_bytes),
+                headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                json=body_json,
                 timeout=30,
             )
         response.raise_for_status()
@@ -390,7 +391,8 @@ def send_graph(account: AccountConfig, payload: dict, config) -> str | None:
         "saveToSentItems": True,
     }
     try:
-        response = requests.post(
+        response = request_with_proxy_fallback(
+            requests.post,
             "https://graph.microsoft.com/v1.0/me/sendMail",
             headers=headers,
             json=graph_body,
@@ -455,7 +457,8 @@ def reconcile_graph_sent(
         "$select": "id,subject,sentDateTime,toRecipients",
     }
     try:
-        response = requests.get(
+        response = request_with_proxy_fallback(
+            requests.get,
             "https://graph.microsoft.com/v1.0/me/mailFolders/SentItems/messages",
             headers=headers,
             params=params,
@@ -511,10 +514,22 @@ def send_oauth_with_reconcile(
     folder (they always have IMAP access); pure-Graph mailboxes reconcile
     through Graph's Sent Items. Mirrors send_with_reconcile for the OAuth path.
     """
+    source = str(account.source or "").strip().lower()
+    if payload.get("_is_retry"):
+        try:
+            if source == "graph_outlook":
+                reconciled = reconcile_graph_sent(account, payload, config)
+            else:
+                reconciled = reconcile_sent_folder(account, payload, config)
+        except ReconcileError as error:
+            raise OutboundOutcomeUnknown(
+                f"pre-send OAuth reconciliation failed for {account.id}: {error}") from None
+        if reconciled is not None:
+            log.info("OAuth pre-send reconciled: account=%s message=%s", account.id, reconciled)
+            return reconciled
     try:
         return send_outbound_oauth(account, payload, config)
     except OutboundOutcomeUnknown as original:
-        source = str(account.source or "").strip().lower()
         try:
             if source == "graph_outlook":
                 reconciled = reconcile_graph_sent(account, payload, config)

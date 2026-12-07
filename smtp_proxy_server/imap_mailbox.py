@@ -66,6 +66,7 @@ class SimpleMailbox:
         self._flags: dict[int, set[str]] = {}
         self._cache = MessageCache(max_size=settings.imap_cache_size)
         self._uid_index_built = False
+        self._writeable = True
         if hasattr(self._flag_store, "get_or_create_uidvalidity"):
             self._uid_validity = self._flag_store.get_or_create_uidvalidity(address, name)
         else:
@@ -89,8 +90,11 @@ class SimpleMailbox:
             if r"\Seen" not in self._flags.get(u, set())
         )
 
+    def set_writeable(self, value: bool):
+        self._writeable = bool(value)
+
     def isWriteable(self):
-        return 1
+        return 1 if self._writeable else 0
 
     def destroy(self):
         pass
@@ -125,6 +129,41 @@ class SimpleMailbox:
         return self._client.get_message_count(self.name)
 
     @defer.inlineCallbacks
+    def _refresh_uid_index_if_stale(self):
+        if not self._uid_index_built:
+            yield self._build_uid_index()
+        else:
+            count = yield self._refresh_count()
+            if count != self._message_count:
+                self._message_count = count
+                yield self._build_uid_index()
+
+    def _cache_item(self, uid_val: int, item: dict) -> None:
+        if uid_val in self._cache:
+            return
+        try:
+            if self.name == "INBOX":
+                if "raw" not in item:
+                    return
+                raw = fix_mojibake(item.get("raw", ""))
+                raw = clean_raw_headers(raw)
+                email_model = parse_email(raw)
+            elif self.name == "SENT":
+                if "raw" not in item:
+                    return
+                email_model, raw = generate_email_model(item)
+            else:
+                return
+            flags = self._flags.get(uid_val, set())
+            msg = SimpleMessage(
+                uid_val, email_model, flags=flags, raw=raw,
+                created_at=item.get("created_at"),
+            )
+            self._cache.put(uid_val, msg)
+        except Exception as e:
+            _logger.error(f"Failed to parse message uid={uid_val}: {e}")
+
+    @defer.inlineCallbacks
     def _build_uid_index(self):
         """Build UID index by fetching all message IDs from backend."""
         count = yield self._client.get_message_count(self.name)
@@ -137,6 +176,11 @@ class SimpleMailbox:
             self._flags = {}
             return
 
+        # Load persisted flags before populating cache so cached messages carry current flags.
+        self._flags = yield threads.deferToThread(
+            self._flag_store.get_all, self._address, self.name
+        )
+
         uid_set = set()
         batch_size = 100
         offset = 0
@@ -146,23 +190,23 @@ class SimpleMailbox:
             results, _ = yield self._client.get_messages(
                 self.name, limit, offset
             )
+            if not results:
+                break
             for item in results:
                 item_id = item.get("id")
-                if item_id is not None and item_id not in uid_set:
+                if item_id is not None:
                     uid_set.add(item_id)
+                    if len(self._cache) < settings.imap_cache_size:
+                        self._cache_item(item_id, item)
             _logger.info(
                 "UID index batch: offset=%d limit=%d got=%d total_uids=%d",
                 offset, limit, len(results), len(uid_set),
             )
-            offset += limit
+            offset += len(results)
 
         self._uid_index = sorted(uid_set)
         self._uid_index_built = True
-        # Load persisted flags (e.g. \Seen set by a previous IMAP session) so
-        # STORE results survive reconnects instead of resetting every session.
-        self._flags = yield threads.deferToThread(
-            self._flag_store.get_all, self._address, self.name
-        )
+        self._message_count = len(self._uid_index)
         _logger.info(
             "UID index built for %s: %d UIDs, range=%s..%s",
             self.name, len(self._uid_index),
@@ -184,8 +228,9 @@ class SimpleMailbox:
         return None
 
     def _resolve_message_set(self, messages, uid: bool) -> list[int]:
-        """Resolve an IMAP MessageSet to a list of UIDs."""
+        """Resolve an IMAP MessageSet to a deduplicated ordered list of UIDs."""
         result_uids = []
+        seen = set()
         if not self._uid_index:
             return result_uids
 
@@ -199,27 +244,47 @@ class SimpleMailbox:
 
         for start, end in messages.ranges:
             if uid:
+                actual_start = start if start is not None else max_uid
                 actual_end = end if end is not None else max_uid
+                if actual_start > actual_end:
+                    actual_start, actual_end = actual_end, actual_start
                 for u in self._uid_index:
-                    if start <= u <= actual_end:
+                    if actual_start <= u <= actual_end and u not in seen:
+                        seen.add(u)
                         result_uids.append(u)
             else:
+                actual_start = start if start is not None else max_seq
                 actual_end = end if end is not None else max_seq
-                actual_start = max(start, 1)
+                if actual_start > actual_end:
+                    actual_start, actual_end = actual_end, actual_start
+                actual_start = max(actual_start, 1)
                 actual_end = min(actual_end, max_seq)
                 for seq in range(actual_start, actual_end + 1):
                     u = self._seq_to_uid(seq)
-                    if u is not None:
+                    if u is not None and u not in seen:
+                        seen.add(u)
                         result_uids.append(u)
 
         return result_uids
 
     @defer.inlineCallbacks
     def _fetch_and_cache_messages(self, uids: list[int]):
-        """Fetch uncached messages from backend in batches."""
+        """Fetch uncached messages from backend via single-item lookup or batch scan."""
         uncached = [u for u in uids if u not in self._cache]
         if not uncached:
             return
+
+        if self.name == "INBOX" and len(uncached) <= 5 and hasattr(self._client, "get_message"):
+            remaining = []
+            for uid_val in uncached:
+                item = yield self._client.get_message(self.name, uid_val)
+                if isinstance(item, dict) and item.get("id") is not None:
+                    self._cache_item(uid_val, item)
+                if uid_val not in self._cache:
+                    remaining.append(uid_val)
+            uncached = remaining
+            if not uncached:
+                return
 
         uncached_set = set(uncached)
         id_to_data = {}
@@ -242,6 +307,8 @@ class SimpleMailbox:
             results, _ = yield self._client.get_messages(
                 self.name, limit, offset
             )
+            if not results:
+                break
             for item in results:
                 item_id = item.get("id")
                 if item_id in uncached_set and item_id not in fetched_ids:
@@ -250,7 +317,7 @@ class SimpleMailbox:
 
             if len(fetched_ids) >= len(uncached):
                 break
-            offset += limit
+            offset += len(results)
 
         _logger.info(
             "Fetched %d/%d messages for %s",
@@ -259,29 +326,7 @@ class SimpleMailbox:
 
         for uid_val in uncached:
             if uid_val in id_to_data:
-                item = id_to_data[uid_val]
-                try:
-                    if self.name == "INBOX":
-                        raw = item.get("raw", "")
-                        raw = fix_mojibake(raw)
-                        raw = clean_raw_headers(raw)
-                        email_model = parse_email(raw)
-                    elif self.name == "SENT":
-                        email_model, raw = generate_email_model(item)
-                    else:
-                        continue
-
-                    # Flags default to unseen (empty set) unless a previous
-                    # STORE persisted them via self._flag_store; self._flags
-                    # is refreshed from that store in _build_uid_index().
-                    flags = self._flags.get(uid_val, set())
-                    msg = SimpleMessage(
-                        uid_val, email_model, flags=flags, raw=raw,
-                        created_at=item.get("created_at"),
-                    )
-                    self._cache.put(uid_val, msg)
-                except Exception as e:
-                    _logger.error(f"Failed to parse message uid={uid_val}: {e}")
+                self._cache_item(uid_val, id_to_data[uid_val])
 
     @defer.inlineCallbacks
     def fetch(self, messages, uid):
@@ -317,7 +362,7 @@ class SimpleMailbox:
         return result
 
     def getUID(self, message):
-        return message
+        return self._seq_to_uid(message) or 0
 
     @defer.inlineCallbacks
     def store(self, messages, flags, mode, uid):
@@ -365,32 +410,64 @@ class SimpleMailbox:
         "UNDRAFT": ("\\Draft", False),
     }
 
+    _ONE_ARG_SEARCH_KEYS = frozenset({
+        "BCC", "BODY", "CC", "FROM", "LARGER", "ON", "SENTBEFORE",
+        "SENTON", "SENTSINCE", "SINCE", "SMALLER", "SUBJECT", "TEXT",
+        "TO", "BEFORE", "KEYWORD", "UNKEYWORD", "UID",
+    })
+
+    @classmethod
+    def _eval_search_term(cls, tokens: list, idx: int, msg_flags: set[str]) -> tuple[bool, int]:
+        if idx >= len(tokens):
+            return True, idx
+        term = tokens[idx]
+        if isinstance(term, (list, tuple)):
+            return cls._eval_search_all(list(term), msg_flags), idx + 1
+        if isinstance(term, bytes):
+            term = term.decode("ascii", "ignore")
+        if not isinstance(term, str):
+            return True, idx + 1
+        upper = term.upper()
+        if upper == "NOT":
+            sub, nxt = cls._eval_search_term(tokens, idx + 1, msg_flags)
+            return (not sub), nxt
+        if upper == "OR":
+            left, nxt = cls._eval_search_term(tokens, idx + 1, msg_flags)
+            right, nxt2 = cls._eval_search_term(tokens, nxt, msg_flags)
+            return (left or right), nxt2
+        if upper == "HEADER":
+            return True, min(len(tokens), idx + 3)
+        if upper in cls._ONE_ARG_SEARCH_KEYS:
+            return True, min(len(tokens), idx + 2)
+        predicate = cls._FLAG_SEARCH_KEYS.get(upper)
+        if predicate is not None:
+            flag, present = predicate
+            return ((flag in msg_flags) is present), idx + 1
+        return True, idx + 1
+
+    @classmethod
+    def _eval_search_all(cls, tokens: list, msg_flags: set[str]) -> bool:
+        idx = 0
+        while idx < len(tokens):
+            matched, idx = cls._eval_search_term(tokens, idx, msg_flags)
+            if not matched:
+                return False
+        return True
+
     @defer.inlineCallbacks
     def search(self, query, uid):
         if not self._uid_index_built:
             yield self._build_uid_index()
 
-        predicates = []
-        for term in query:
-            if isinstance(term, bytes):
-                term = term.decode("ascii", "ignore")
-            if not isinstance(term, str):
-                continue
-            predicate = self._FLAG_SEARCH_KEYS.get(term.upper())
-            if predicate is not None:
-                predicates.append(predicate)
-
+        tokens = list(query) if not isinstance(query, list) else query
         matched = [
             u for u in self._uid_index
-            if all(
-                (flag in self._flags.get(u, set())) is present
-                for flag, present in predicates
-            )
+            if self._eval_search_all(tokens, self._flags.get(u, set()))
         ]
 
         _logger.info(
-            "SEARCH: uid=%s predicates=%d matched=%d/%d",
-            uid, len(predicates), len(matched), len(self._uid_index),
+            "SEARCH: uid=%s matched=%d/%d",
+            uid, len(matched), len(self._uid_index),
         )
 
         if uid:

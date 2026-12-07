@@ -57,30 +57,36 @@ jobs:
 
           MODIFIED_ACCOUNTS=()
           cleanup() {
+            local rc=$? restore_err=0
             for entry in "${MODIFIED_ACCOUNTS[@]:-}"; do
               [ -n "$entry" ] || continue
               acct_id="${entry%%:*}"
               prev_can_send="${entry#*:}"
-              pnpm exec wrangler d1 execute DB --remote --yes --command \
-                "UPDATE user_mail_accounts SET can_send=${prev_can_send} WHERE id='${acct_id}'" >/dev/null 2>&1 || true
+              if ! pnpm exec wrangler d1 execute DB --remote --yes --command \
+                "UPDATE user_mail_accounts SET can_send=${prev_can_send} WHERE id='${acct_id}'" >/dev/null 2>&1; then
+                echo "::error::Failed to restore can_send=${prev_can_send} for account ${acct_id}" >&2
+                restore_err=1
+              fi
             done
             rm -f wrangler.toml /tmp/jwt_secret.txt
+            if [ "$restore_err" -ne 0 ] && [ "$rc" -eq 0 ]; then
+              exit 1
+            fi
           }
           trap cleanup EXIT
 
           d1q() {
-            pnpm exec wrangler d1 execute DB --remote --command "$1" --json 2>/dev/null \
-              | python3 -c "
+            local raw_json
+            raw_json=$(pnpm exec wrangler d1 execute DB --remote --command "$1" --json)
+            printf '%s' "$raw_json" | PYTHONPATH=.. python3 -c '
           import sys, json
-          try:
-              data = json.load(sys.stdin)
-          except Exception:
-              print(''); sys.exit(0)
-          rows = data if isinstance(data, list) else data.get('results', [])
-          if isinstance(rows, list) and rows and isinstance(rows[0], dict) and 'results' in rows[0]:
-              rows = rows[0]['results']
-          print(json.dumps(rows[0]) if rows else '')
-          "
+          from db.wrangler_json import load_first_json_document
+          data = load_first_json_document(sys.stdin.read())
+          rows = data if isinstance(data, list) else data.get("results", [])
+          if isinstance(rows, list) and rows and isinstance(rows[0], dict) and "results" in rows[0]:
+              rows = rows[0]["results"]
+          print(json.dumps(rows[0]) if rows else "")
+          '
           }
 
           ACCOUNT_JSON=$(d1q "SELECT a.id AS account_id, a.user_id, a.source, a.username, a.can_send, u.user_email FROM user_mail_accounts a JOIN users u ON u.id=a.user_id WHERE (a.source IN ('imap_qq','imap_163','imap_custom') AND a.cred_enc IS NOT NULL) OR (a.source IN ('imap_gmail','imap_outlook','msa','graph_outlook') AND a.oauth_enc IS NOT NULL) ORDER BY CASE WHEN a.source IN ('imap_qq','imap_163','imap_custom') THEN 0 ELSE 1 END, a.created_at DESC LIMIT 1")
@@ -153,7 +159,7 @@ jobs:
             cur=""
             for i in $(seq 1 48); do
               sleep 5
-              status=$(d1q "SELECT status, attempts, COALESCE(last_error,'') AS last_error FROM outbound_mail_jobs WHERE id='${job_id}'" 2>/dev/null || true)
+              status=$(d1q "SELECT status, attempts, COALESCE(last_error,'') AS last_error FROM outbound_mail_jobs WHERE id='${job_id}'")
               if [ -n "$status" ]; then
                 cur=$(echo "$status" | python3 -c "import sys,json;print(json.load(sys.stdin).get('status',''))" 2>/dev/null || true)
                 echo "poll $i: status=$cur"

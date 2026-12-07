@@ -15,6 +15,7 @@ from .normalize import normalize_message
 from .uploader import upload_emails
 from .imap_base import BATCH_BYTES, BATCH_SIZE, MAX_SINGLE_BYTES
 from .seen_pagination import apply_first_sync_or_batch_limit
+from .transport_retry import DIRECT_PROXIES, request_with_proxy_fallback, run_with_proxy_fallback
 from .folder_catalog import (
     discover_graph_folders,
     maybe_sync_graph_folder_catalog,
@@ -67,7 +68,8 @@ def graph_access_token(oauth: dict, on_rotated=None) -> str:
         payload["scope"] = oauth["scope"]
 
     tenant = oauth.get("tenant", "consumers")
-    r = requests.post(
+    r = request_with_proxy_fallback(
+        requests.post,
         f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
         data=payload,
         timeout=30,
@@ -131,7 +133,8 @@ def _resolve_immutable_metadata(access_token: str, items: list[dict]) -> dict[st
                 "headers": {"Prefer": GRAPH_IMMUTABLE_PREFER},
             })
 
-        response = requests.post(
+        response = request_with_proxy_fallback(
+            requests.post,
             "https://graph.microsoft.com/v1.0/$batch",
             headers=auth_headers,
             json={"requests": batch_requests},
@@ -254,7 +257,7 @@ def _collect_pending_graph_items(
         if url in visited_urls:
             raise RuntimeError("graph message pagination loop detected")
         visited_urls.add(url)
-        response = requests.get(url, headers=headers, timeout=30)
+        response = request_with_proxy_fallback(requests.get, url, headers=headers, timeout=30)
         response.raise_for_status()
         payload = response.json()
         values = payload.get("value", []) if isinstance(payload, dict) else []
@@ -322,9 +325,14 @@ def fetch_graph_messages(
         legacy_id = item["id"]
         stable = immutable[legacy_id]
         mime_url = f"https://graph.microsoft.com/v1.0/me/messages/{quote(legacy_id, safe='')}/$value"
-        res = (requests.get(mime_url, headers=headers, timeout=30, stream=True)
-               if requests.get is _STOCK_REQUESTS_GET
-               else requests.get(mime_url, headers=headers, timeout=30))
+        res = run_with_proxy_fallback(
+            lambda: (requests.get(mime_url, headers=headers, timeout=30, stream=True)
+                     if requests.get is _STOCK_REQUESTS_GET
+                     else requests.get(mime_url, headers=headers, timeout=30)),
+            lambda: (requests.get(mime_url, headers=headers, timeout=30, stream=True, proxies=DIRECT_PROXIES)
+                     if requests.get is _STOCK_REQUESTS_GET
+                     else requests.get(mime_url, headers=headers, timeout=30, proxies=DIRECT_PROXIES)),
+        )
         try:
             if res.status_code != 200:
                 # A MIME GET failure is retryable. Stop at the first hole so this run can

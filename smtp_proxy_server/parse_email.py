@@ -2,8 +2,10 @@ import json
 import logging
 import email
 
+from email.header import Header
 from email.message import Message
 from email.mime.text import MIMEText
+from email.utils import formataddr
 
 from models import EmailModel
 from imap_message import parse_created_at, format_rfc2822_date
@@ -39,15 +41,19 @@ def get_email_model(msg: Message):
     )
 
 
+_HEADER_BODY_SPLIT_RE = re.compile(r'(\r?\n\r?\n)', maxsplit=1) if False else re.compile(r'(\r?\n\r?\n)')
+
+
 def clean_raw_headers(raw: str) -> str:
     """Remove empty header lines that break Python email parser.
 
-    Some emails (e.g. from Gmail via Cloudflare) have duplicate headers
-    like 'Content-Type: \\n' (empty) followed by the real Content-Type.
-    The empty one confuses email.message_from_string().
-
-    Applies globally so nested message/rfc822 parts are also cleaned.
+    Only cleans the RFC 5322 header section before the first blank line so body
+    lines matching `Key:` are never modified.
     """
+    parts = _HEADER_BODY_SPLIT_RE.split(raw, maxsplit=1)
+    if len(parts) == 3:
+        head, sep, body = parts
+        return _EMPTY_HEADER_RE.sub('', head) + sep + body
     return _EMPTY_HEADER_RE.sub('', raw)
 
 
@@ -96,6 +102,19 @@ def parse_email(raw: str) -> EmailModel:
 
 
 
+def _sanitize_header_text(value: str) -> str:
+    return str(value or "").replace("\r", "").replace("\n", " ").strip()
+
+
+def _format_address(name: str, addr: str) -> str:
+    clean_addr = _sanitize_header_text(addr)
+    clean_name = _sanitize_header_text(name)
+    if not clean_name:
+        return clean_addr
+    encoded_name = clean_name if clean_name.isascii() else Header(clean_name, "utf-8").encode()
+    return formataddr((encoded_name, clean_addr))
+
+
 def generate_email_model(item: dict) -> tuple[EmailModel, str]:
     """Build an EmailModel from a sendbox item.
 
@@ -104,21 +123,23 @@ def generate_email_model(item: dict) -> tuple[EmailModel, str]:
     """
     email_json = json.loads(item["raw"])
     if email_json.get("version") == "v2":
-        from_addr = f'{email_json["from_name"]} <{item["address"]}>' if email_json.get("from_name") else item["address"]
-        to_addr = f'{email_json["to_name"]} <{email_json["to_mail"]}>' if email_json.get("to_name") else email_json["to_mail"]
+        from_addr = _format_address(email_json.get("from_name") or "", item["address"])
+        to_addr = _format_address(email_json.get("to_name") or "", email_json["to_mail"])
         content = email_json["content"]
         subtype = "html" if email_json.get("is_html") else "plain"
     else:
-        from_addr = f'{email_json["from"]["name"]} <{email_json["from"]["email"]}>'
+        from_addr = _format_address(email_json["from"].get("name") or "", email_json["from"]["email"])
         to_addr = ", ".join(
-            [f"{to['name']} <{to['email']}>" for to in email_json["personalizations"][0]["to"]])
+            _format_address(to.get("name") or "", to["email"])
+            for to in email_json["personalizations"][0]["to"]
+        )
         content = email_json["content"][0]["value"]
         subtype = "html" if "html" in email_json["content"][0]["type"] else "plain"
 
     message = MIMEText(content, subtype, "utf-8")
     message['From'] = from_addr
     message['To'] = to_addr
-    message['Subject'] = email_json["subject"]
+    message['Subject'] = _sanitize_header_text(email_json["subject"])
     dt = parse_created_at(item["created_at"])
     if dt:
         message["Date"] = format_rfc2822_date(dt)

@@ -21,7 +21,7 @@ log = logging.getLogger("one-mail-agg")
 TRANSPORT_ERRORS = (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
 RETRY_ATTEMPTS = 2
 RETRY_DELAY_SECONDS = 0.5
-DIRECT_PROXIES = {"http": None, "https": None}
+DIRECT_PROXIES = {"http": None, "https": None, "all": None}
 _PROXY_BYPASS_SECONDS = 60.0
 _proxy_bypass_until = 0.0
 
@@ -70,6 +70,14 @@ def run_with_proxy_fallback(call, direct_call=None):
             if "proxies" not in str(type_err):
                 raise
             raise exc from type_err
+
+
+def request_with_proxy_fallback(request_fn, *args, **kwargs):
+    """Invoke ``request_fn(*args, **kwargs)``, falling back on ProxyError with direct proxies."""
+    return run_with_proxy_fallback(
+        lambda: request_fn(*args, **kwargs),
+        lambda: request_fn(*args, **kwargs, proxies=DIRECT_PROXIES),
+    )
 
 
 def call_with_transport_retry(call, *, attempts: int = RETRY_ATTEMPTS,

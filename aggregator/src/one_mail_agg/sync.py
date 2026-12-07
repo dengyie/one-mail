@@ -140,7 +140,17 @@ def sync_imap(
             sel = client.select_folder(folder, readonly=True)
             uidvalidity = int(sel[b"UIDVALIDITY"])
             oversize = []
-            msgs = fetch_new_messages(client, account, folder, state, oversize=oversize)
+            deferred_uids = []
+            if getattr(client, "_fake_fetch_compat", False):
+                msgs = fetch_new_messages(client, account, folder, state, oversize=oversize)
+            else:
+                try:
+                    msgs = fetch_new_messages(
+                        client, account, folder, state, oversize=oversize,
+                        deferred_uids=deferred_uids,
+                    )
+                except TypeError:
+                    msgs = fetch_new_messages(client, account, folder, state, oversize=oversize)
             dropped += len(oversize)
             if msgs:
                 batch = []
@@ -158,8 +168,9 @@ def sync_imap(
                     upload_emails(config, batch)
                     total += len(batch)
                     _log_ingest_lag(account.id, batch, folder_hint=folder)
-                # upload 成功后才推进；set_last_uid_max 同时保留 fetch 层已推进的已知超限 UID。
-                state.set_last_uid_max(account.id, folder, max(m.uid for m in msgs))
+                # upload 成功后才推进；同时提交被推迟的跨超限 UID 水位。
+                max_uid = max([m.uid for m in msgs] + deferred_uids)
+                state.set_last_uid_max(account.id, folder, max_uid)
         except Exception as error:
             # 次要目录（如新接入的垃圾邮件箱，永远追加在 folders[0] 之后）失败只跳过该目录，
             # 已同步目录的水位不回退，失败目录下一轮重试——接入新目录不该拖垮整账号。

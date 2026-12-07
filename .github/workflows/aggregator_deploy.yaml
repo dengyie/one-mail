@@ -87,6 +87,7 @@ jobs:
           chmod 600 ~/.ssh/known_hosts
 
       - name: Install aggregator and attachment storage
+        id: install
         shell: bash
         env:
           LH_SSH_HOST: ${{ secrets.LH_SSH_HOST }}
@@ -139,15 +140,26 @@ jobs:
             fi
           }
           trap cleanup_remote_stage EXIT
-          # The stage path is intentionally expanded by the runner into each
-          # scp destination; the remote shell receives it as a literal path.
-          # shellcheck disable=SC2029
-          scp "${SCP_OPTS[@]}" /tmp/one-mail-aggregator.tgz \
-            "$USER@$LH_SSH_HOST:$REMOTE_STAGE/aggregator.tgz"
-          # shellcheck disable=SC2029
-          printf '%s' "$ATTACHMENT_STORAGE_TOKEN" | \
-            ssh "${SSH_OPTS[@]}" "$USER@$LH_SSH_HOST" \
-            "umask 077; cat > '$REMOTE_STAGE/attachment-storage.token'; chmod 0600 '$REMOTE_STAGE/attachment-storage.token'"
+          retry_xfer() {
+            local attempt out rc mode="$1"; shift
+            for attempt in 1 2 3 4; do
+              rc=0
+              if [ "$mode" = "scp" ]; then out=$(scp "${SCP_OPTS[@]}" "$@" 2>&1) || rc=$?; else out=$(ssh "${SSH_OPTS[@]}" "$@" 2>&1) || rc=$?; fi
+              [ "$rc" -eq 0 ] && return 0
+              printf '%s' "$out" | grep -qE 'kex_exchange_identification|Connection reset|Connection closed' || { printf '%s\n' "$out" >&2; return "$rc"; }
+              echo "Transfer attempt $attempt reset; retrying in $((attempt * 5))s" >&2; sleep $((attempt * 5))
+            done
+            printf '%s\n' "$out" >&2; return 1
+          }
+          retry_xfer scp /tmp/one-mail-aggregator.tgz "$USER@$LH_SSH_HOST:$REMOTE_STAGE/aggregator.tgz"
+          for attempt in 1 2 3 4; do
+            rc=0
+            out=$(printf '%s' "$ATTACHMENT_STORAGE_TOKEN" | ssh "${SSH_OPTS[@]}" "$USER@$LH_SSH_HOST" "umask 077; cat > '$REMOTE_STAGE/attachment-storage.token'; chmod 0600 '$REMOTE_STAGE/attachment-storage.token'" 2>&1) || rc=$?
+            [ "$rc" -eq 0 ] && break
+            printf '%s' "$out" | grep -qE 'kex_exchange_identification|Connection reset|Connection closed' || { printf '%s\n' "$out" >&2; exit "$rc"; }
+            [ "$attempt" -eq 4 ] && { printf '%s\n' "$out" >&2; exit 1; }
+            sleep $((attempt * 5))
+          done
 
           # The D1 backup program is optional: no token means no unit.
           if [ -n "${D1_BACKUP_API_TOKEN:-}" ]; then
@@ -155,39 +167,40 @@ jobs:
               echo "::error::D1_BACKUP_API_TOKEN is shorter than 20 characters."
               exit 1
             fi
-            # shellcheck disable=SC2029
-            printf '%s' "$D1_BACKUP_API_TOKEN" | \
-              ssh "${SSH_OPTS[@]}" "$USER@$LH_SSH_HOST" \
-              "umask 077; cat > '$REMOTE_STAGE/d1-backup.token'; chmod 0600 '$REMOTE_STAGE/d1-backup.token'"
+            for attempt in 1 2 3 4; do
+              rc=0
+              out=$(printf '%s' "$D1_BACKUP_API_TOKEN" | ssh "${SSH_OPTS[@]}" "$USER@$LH_SSH_HOST" "umask 077; cat > '$REMOTE_STAGE/d1-backup.token'; chmod 0600 '$REMOTE_STAGE/d1-backup.token'" 2>&1) || rc=$?
+              [ "$rc" -eq 0 ] && break
+              printf '%s' "$out" | grep -qE 'kex_exchange_identification|Connection reset|Connection closed' || { printf '%s\n' "$out" >&2; exit "$rc"; }
+              [ "$attempt" -eq 4 ] && { printf '%s\n' "$out" >&2; exit 1; }
+              sleep $((attempt * 5))
+            done
           else
             echo "D1_BACKUP_API_TOKEN is not set; the D1 backup program stays disabled"
           fi
 
-          # shellcheck disable=SC2029
           ssh "${SSH_OPTS[@]}" "$USER@$LH_SSH_HOST" "REMOTE_STAGE='$REMOTE_STAGE' bash -s" <<'REMOTE'
           set -euo pipefail
-          trap 'rm -rf "$REMOTE_STAGE"' EXIT
           BASE=/opt/one-mail-agg
           AGG="$BASE/aggregator"
           STAGE="$BASE/.aggregator-stage.$$"
           BACKUP="$BASE/.aggregator-backup-current"
+          trap 'rm -rf "$STAGE" "$REMOTE_STAGE"' EXIT
           exec 9>/tmp/one-mail-agg-deploy.lock
           flock 9
 
           save_runtime_file() {
-            name=$1
-            source=$2
+            name=$1 source=$2
             if [ -e "$source" ] || [ -L "$source" ]; then
-              mv "$source" "$BACKUP/runtime/$name"
+              cp -p "$source" "$BACKUP/runtime/$name"
               : > "$BACKUP/runtime/$name.present"
             fi
           }
 
           restore_runtime_file() {
-            name=$1
-            target=$2
+            name=$1 target=$2
             if [ -f "$BACKUP/runtime/$name.present" ]; then
-              mv "$BACKUP/runtime/$name" "$target"
+              mv "$BACKUP/runtime/$name" "$target" && rm -f "$BACKUP/runtime/$name.present"
             else
               rm -f "$target"
             fi
@@ -205,84 +218,60 @@ jobs:
             for path in src tests deploy pyproject.toml README.md; do
               marker_path=${path//\//_}
               if [ -f "$BACKUP/runtime/managed-$marker_path.touched" ]; then
-                if [ -e "$AGG/$path" ] || [ -L "$AGG/$path" ]; then
-                  rm -rf "$AGG/$path" || rollback_failed=1
+                if [ -e "$BACKUP/$path" ] || [ -L "$BACKUP/$path" ] || [ ! -f "$BACKUP/runtime/managed-$marker_path.existed" ]; then
+                  if [ -e "$AGG/$path" ] || [ -L "$AGG/$path" ]; then rm -rf "$AGG/$path" || rollback_failed=1; fi
                 fi
                 if [ -e "$BACKUP/$path" ] || [ -L "$BACKUP/$path" ]; then
                   mv "$BACKUP/$path" "$AGG/$path" || rollback_failed=1
                 fi
+                rm -f "$BACKUP/runtime/managed-$marker_path.touched" "$BACKUP/runtime/managed-$marker_path.existed"
               fi
             done
-            if [ -f "$BACKUP/runtime/managed-pyproject.toml.touched" ]; then
-              "$AGG/.venv/bin/pip" install --no-deps -e "$AGG" || rollback_failed=1
-            fi
             if [ -f "$BACKUP/runtime/snapshot-complete" ]; then
+              "$AGG/.venv/bin/pip" install --no-deps -e "$AGG" || rollback_failed=1
               restore_runtime_file agg-loop.sh "$BASE/agg-loop.sh" || rollback_failed=1
-              # Until the matching backend deploy is confirmed, roll the storage
-              # side back too so the host returns to its exact prior state.
               if [ ! -f "$BACKUP/runtime/backend-ready" ]; then
                 restore_runtime_file attachment-storage.sh "$BASE/attachment-storage.sh" || rollback_failed=1
                 restore_runtime_file attachment-storage.token "$BASE/attachment-storage.token" || rollback_failed=1
-                if [ "$(cat "$BACKUP/runtime/storage-was-running" 2>/dev/null)" = "yes" ]; then
-                  systemctl restart one-mail-attachment-storage || rollback_failed=1
-                fi
+                [ "$(cat "$BACKUP/runtime/storage-was-running" 2>/dev/null)" = "yes" ] && { systemctl restart one-mail-attachment-storage || rollback_failed=1; }
               fi
-              if [ -f "$BACKUP/runtime/agg-restart-attempted" ] \
-                && [ "$(cat "$BACKUP/runtime/agg-was-running" 2>/dev/null)" = "yes" ]; then
+              if [ -f "$BACKUP/runtime/agg-restart-attempted" ] && [ "$(cat "$BACKUP/runtime/agg-was-running" 2>/dev/null)" = "yes" ]; then
                 systemctl restart one-mail-agg || rollback_failed=1
               fi
             fi
-            if [ "$rollback_failed" -eq 0 ]; then
-              rm -rf "$BACKUP"
-            else
-              echo "Rollback was incomplete; preserving $BACKUP for recovery" >&2
-            fi
+            if [ "$rollback_failed" -eq 0 ]; then rm -rf "$BACKUP"; else echo "Rollback was incomplete; preserving $BACKUP for recovery" >&2; fi
             rm -rf "$STAGE" "$REMOTE_STAGE"
             return "$status"
           }
-          trap 'status=$?; if [ "$status" -ne 0 ]; then restore_previous "$status" || true; else rm -rf "$STAGE" "$REMOTE_STAGE"; fi; exit "$status"' EXIT
 
           test -f "$BASE/config.json"
           test -x "$AGG/.venv/bin/python"
-
-          # Stage and validate the complete archive before touching the live
-          # source. Preserve local runtime state and the existing venv.
-          if [ -e "$BACKUP" ]; then
-            echo "An unfinished deployment backup exists; refusing to overwrite it" >&2
-            exit 1
-          fi
+          if [ -e "$BACKUP" ]; then echo "An unfinished deployment backup exists; refusing to overwrite it" >&2; exit 1; fi
           rm -rf "$STAGE"
-          mkdir -p "$STAGE" "$BACKUP"
+          mkdir -p "$STAGE"
+          tar xzf "$REMOTE_STAGE/aggregator.tgz" -C "$STAGE"
+          for f in pyproject.toml deploy/agg-loop.sh deploy/attachment-storage.sh deploy/d1-backup-install.sh deploy/d1-backup.sh deploy/one-mail-d1-backup.service; do test -f "$STAGE/$f"; done
+          test -f "$STAGE/deploy/verify-deploy.sh"
+          test -d "$STAGE/src/one_mail_agg"
+          PYTHONPATH="$STAGE/src" "$AGG/.venv/bin/python" -c 'import one_mail_agg.d1_backup, one_mail_agg.main, one_mail_agg.idle_worker, one_mail_agg.mutation_jobs, one_mail_agg.mutation_main, one_mail_agg.outbound_jobs, one_mail_agg.agently_source, one_mail_agg.health_report, one_mail_agg.storage_server; print("staged aggregator import OK")'
+
+          mkdir -p "$BACKUP"
           chmod 0700 "$BACKUP"
           mkdir -m 0700 "$BACKUP/runtime"
-          if [ "$(systemctl is-active one-mail-agg 2>/dev/null || true)" = "active" ]; then
-            printf yes > "$BACKUP/runtime/agg-was-running"
-          fi
-          if [ "$(systemctl is-active one-mail-attachment-storage 2>/dev/null || true)" = "active" ]; then
-            printf yes > "$BACKUP/runtime/storage-was-running"
-          fi
+          trap 'status=$?; if [ "$status" -ne 0 ]; then restore_previous "$status" || true; else rm -rf "$STAGE" "$REMOTE_STAGE"; fi; exit "$status"' EXIT
+          if [ "$(systemctl is-active one-mail-agg 2>/dev/null || true)" = "active" ]; then printf yes > "$BACKUP/runtime/agg-was-running"; else printf no > "$BACKUP/runtime/agg-was-running"; fi
+          if [ "$(systemctl is-active one-mail-attachment-storage 2>/dev/null || true)" = "active" ]; then printf yes > "$BACKUP/runtime/storage-was-running"; else printf no > "$BACKUP/runtime/storage-was-running"; fi
           save_runtime_file agg-loop.sh "$BASE/agg-loop.sh"
           save_runtime_file attachment-storage.sh "$BASE/attachment-storage.sh"
           save_runtime_file attachment-storage.token "$BASE/attachment-storage.token"
           : > "$BACKUP/runtime/snapshot-complete"
-          tar xzf "$REMOTE_STAGE/aggregator.tgz" -C "$STAGE"
-          test -f "$STAGE/pyproject.toml"
-          test -d "$STAGE/src/one_mail_agg"
-          test -f "$STAGE/deploy/agg-loop.sh"
-          test -f "$STAGE/deploy/attachment-storage.sh"
-          test -f "$STAGE/deploy/d1-backup-install.sh"
-          test -f "$STAGE/deploy/d1-backup.sh"
-          test -f "$STAGE/deploy/one-mail-d1-backup.service"
-          test -f "$STAGE/deploy/verify-deploy.sh"
-          PYTHONPATH="$STAGE/src" "$AGG/.venv/bin/python" -c \
-            'import one_mail_agg.d1_backup, one_mail_agg.main, one_mail_agg.idle_worker, one_mail_agg.mutation_jobs, one_mail_agg.mutation_main, one_mail_agg.outbound_jobs, one_mail_agg.agently_source, one_mail_agg.health_report, one_mail_agg.storage_server; print("staged aggregator import OK")'
 
           # Move the old managed paths aside, then install the staged paths.
-          # The trap restores these paths if any later step fails.
           for path in src tests deploy pyproject.toml README.md; do
             marker_path=${path//\//_}
             : > "$BACKUP/runtime/managed-$marker_path.touched"
             if [ -e "$AGG/$path" ] || [ -L "$AGG/$path" ]; then
+              : > "$BACKUP/runtime/managed-$marker_path.existed"
               mv "$AGG/$path" "$BACKUP/$path"
             fi
             if [ -e "$STAGE/$path" ] || [ -L "$STAGE/$path" ]; then
@@ -474,7 +463,7 @@ jobs:
           vssh 'BASE=/opt/one-mail-agg bash /opt/one-mail-agg/aggregator/deploy/d1-backup-install.sh status' || true
 
       - name: Roll back failed deployment
-        if: failure()
+        if: failure() && steps.install.outcome == 'success'
         shell: bash
         env:
           LH_SSH_HOST: ${{ secrets.LH_SSH_HOST }}
@@ -496,24 +485,18 @@ jobs:
             exit 0
           fi
           restore_file() {
-            name=$1
-            target=$2
-            if [ -f "$BACKUP/runtime/$name.present" ]; then
-              mv "$BACKUP/runtime/$name" "$target"
-            else
-              rm -f "$target"
-            fi
+            name=$1 target=$2
+            if [ -f "$BACKUP/runtime/$name.present" ]; then mv "$BACKUP/runtime/$name" "$target" && rm -f "$BACKUP/runtime/$name.present"; else rm -f "$target"; fi
           }
           rollback_failed=0
           for path in src tests deploy pyproject.toml README.md; do
             marker_path=${path//\//_}
             if [ -f "$BACKUP/runtime/managed-$marker_path.touched" ]; then
-              if [ -e "$AGG/$path" ] || [ -L "$AGG/$path" ]; then
-                rm -rf "$AGG/$path" || rollback_failed=1
+              if [ -e "$BACKUP/$path" ] || [ -L "$BACKUP/$path" ] || [ ! -f "$BACKUP/runtime/managed-$marker_path.existed" ]; then
+                if [ -e "$AGG/$path" ] || [ -L "$AGG/$path" ]; then rm -rf "$AGG/$path" || rollback_failed=1; fi
               fi
-              if [ -e "$BACKUP/$path" ] || [ -L "$BACKUP/$path" ]; then
-                mv "$BACKUP/$path" "$AGG/$path" || rollback_failed=1
-              fi
+              if [ -e "$BACKUP/$path" ] || [ -L "$BACKUP/$path" ]; then mv "$BACKUP/$path" "$AGG/$path" || rollback_failed=1; fi
+              rm -f "$BACKUP/runtime/managed-$marker_path.touched" "$BACKUP/runtime/managed-$marker_path.existed"
             fi
           done
           if [ -f "$BACKUP/runtime/snapshot-complete" ]; then

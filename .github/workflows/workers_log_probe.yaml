@@ -95,10 +95,19 @@ jobs:
             --data @/tmp/gql-payload.json \
             "https://api.cloudflare.com/client/v4/graphql" || true)
           echo "GraphQL HTTP status: $HTTP_CODE"
+          if [ "$HTTP_CODE" != "200" ] || [ ! -s /tmp/gql-resp.json ]; then
+            echo "::error::GraphQL Analytics request failed (HTTP ${HTTP_CODE:-curl_error})" >&2
+            head -c 500 /tmp/gql-resp.json 2>/dev/null >&2 || true
+            exit 1
+          fi
 
           # GraphQL 错误先输出：authz（token 缺 Account Analytics 读权限）与
           # schema 错误必须显式可见，否则空结果会误导为「线上零错误」。
           jq -r '.errors // [] | .[] | "GQL-ERROR [\(.extensions.code // "?")]: \(.message)"' /tmp/gql-resp.json || true
+          if jq -e '(.errors // []) | length > 0' /tmp/gql-resp.json >/dev/null; then
+            echo "::error::Cloudflare GraphQL returned errors" >&2
+            exit 1
+          fi
 
           echo "=== per-status totals (window: ${SINCE} .. ${UNTIL}) ==="
           jq -r --arg f "$FILTER" '

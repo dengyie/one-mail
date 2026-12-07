@@ -267,3 +267,9 @@ def test_allow_loopback_target_permits_local_http_server(guarded):
         eg._refresh_allowed_loopbacks()
         server.shutdown()
         server.server_close()
+
+
+def test_external_hostname_resolving_to_loopback_proxy_port_blocked(guarded, monkeypatch):
+    _patch_resolver(monkeypatch, {"rebind.example.com": ["127.0.0.1"]})
+    with pytest.raises(EgressBlockedError):
+        _connect("rebind.example.com", 1080)

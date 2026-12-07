@@ -377,3 +377,57 @@ def test_reconcile_sent_folder_handles_non_ascii_subject_without_imap_search_enc
     assert smtp.reconcile_sent_folder(account, payload, None) == "88"
     assert all("测试邮件主题" not in str(item) for crit in captured_criteria for item in crit)
     assert any(crit[:2] == ["HEADER", "Message-ID"] for crit in captured_criteria)
+
+
+def test_deterministic_message_id_strictly_verified_and_pre_send_reconcile(monkeypatch):
+    from types import SimpleNamespace
+
+    account = _smtp_account()
+    payload = _payload(job_id="job-det-1")
+    expected_msgid = smtp.deterministic_message_id(payload)
+    assert expected_msgid is not None and expected_msgid.startswith("<om-")
+
+    wrong_env = SimpleNamespace(
+        subject="Hello",
+        to=(SimpleNamespace(mailbox=b"to", host=b"example.com"),),
+        message_id=b"<wrong-id@example.com>",
+    )
+    client = _FakeImapSent(folders=("Sent",), search_uids=[91], internaldate=_RECENT_DATE, envelope=wrong_env)
+    monkeypatch.setattr(smtp, "_imap_client_for_account", lambda a, c: client)
+    assert smtp.reconcile_sent_folder(account, payload, None) is None
+
+    right_env = SimpleNamespace(
+        subject="Hello",
+        to=(SimpleNamespace(mailbox=b"to", host=b"example.com"),),
+        message_id=expected_msgid.encode("ascii"),
+    )
+    client.envelope = right_env
+    assert smtp.reconcile_sent_folder(account, payload, None) == "91"
+
+    called_send = []
+    monkeypatch.setattr(smtp, "send_smtp_message", lambda *a: called_send.append(a))
+    retry_payload = _payload(job_id="job-det-1", _is_retry=True)
+    assert smtp.send_with_reconcile(account, retry_payload, None) == "91"
+    assert called_send == []
+
+
+def test_send_smtp_message_4xx_retryable_vs_5xx_terminal(monkeypatch):
+    import smtplib
+
+    account = _smtp_account()
+
+    class _Client4xx(_FakeSMTP):
+        def send_message(self, msg, from_addr, to_addr):
+            raise smtplib.SMTPDataError(451, b"Requested action aborted: try again later")
+
+    monkeypatch.setattr(smtp, "connect_smtp", lambda *a, **k: _Client4xx())
+    with pytest.raises(smtp.OutboundOutcomeUnknown):
+        smtp.send_smtp_message(account, _payload())
+
+    class _Client5xx(_FakeSMTP):
+        def send_message(self, msg, from_addr, to_addr):
+            raise smtplib.SMTPDataError(550, b"5.1.1 User unknown")
+
+    monkeypatch.setattr(smtp, "connect_smtp", lambda *a, **k: _Client5xx())
+    with pytest.raises(smtp.OutboundSendError):
+        smtp.send_smtp_message(account, _payload())

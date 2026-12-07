@@ -135,3 +135,28 @@ def test_run_once_backoff_skips_account_in_retry_after_3_failures(tmp_path, monk
     res5 = all_res[4]
     assert res5["bad-acc"]["error"].startswith("skipped (consecutive_failures=")
     assert "good-acc" in res4 and "good-acc" in res5   # 健康账号照常
+
+
+def test_duplicate_user_account_warns_once_then_debug(tmp_path, monkeypatch, caplog):
+    import logging
+    from one_mail_agg.state import SyncState
+
+    main_mod._clear_user_accounts_cache()
+    acc1 = AccountConfig(id="static-1", source="imap_custom", host="imap.corp.example",
+                         port=993, username="dup@corp.example", password="p", folders=["INBOX"])
+    dup_user = AccountConfig(id="user-dup", source="imap_custom", host="imap.corp.example",
+                             port=993, username="dup@corp.example", password="p",
+                             folders=["INBOX"], user_managed=True)
+    cfg = Config(worker_base_url="https://w", admin_token="t", accounts=[acc1],
+                 state_path=str(tmp_path / "st.json"))
+    st = SyncState(str(tmp_path / "st.json"))
+    monkeypatch.setattr(main_mod, "fetch_user_accounts", lambda *a, **kw: [dup_user])
+    monkeypatch.setattr(main_mod, "assert_public_user_account", lambda _a: None)
+
+    with caplog.at_level(logging.DEBUG, logger="one-mail-agg"):
+        main_mod.get_merged_accounts(cfg, st)
+        main_mod.get_merged_accounts(cfg, st)
+
+    dup_recs = [r for r in caplog.records if "skip duplicate user account" in r.message]
+    assert [r.levelno for r in dup_recs] == [logging.WARNING, logging.DEBUG]
+    main_mod._clear_user_accounts_cache()

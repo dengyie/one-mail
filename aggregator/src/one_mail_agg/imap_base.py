@@ -73,7 +73,8 @@ def _size_value(raw_size) -> int | None:
 
 
 def fetch_new_messages(client, account: AccountConfig, folder: str, state: SyncState,
-                       oversize: list[int] | None = None) -> list[RawMessage]:
+                       oversize: list[int] | None = None,
+                       deferred_uids: list[int] | None = None) -> list[RawMessage]:
     """按 UID 单调窗口拉取新邮件。
 
     `oversize` 保留现有可观测性：SIZE 探测结果里所有未知 UID 都会计入 dropped；
@@ -96,7 +97,7 @@ def fetch_new_messages(client, account: AccountConfig, folder: str, state: SyncS
         state.set_uidvalidity(account.id, folder, uidvalidity)
 
     uids = client.search(["UID", f"{last_uid + 1}:*"], charset=None)
-    uids = [u for u in uids if u > last_uid]
+    uids = sorted(u for u in uids if u > last_uid)
     if not uids:
         return []
 
@@ -135,7 +136,10 @@ def fetch_new_messages(client, account: AccountConfig, folder: str, state: SyncS
         if size > MAX_SINGLE_BYTES:
             if oversize is not None:
                 oversize.append(u)
-            state.set_last_uid_max(account.id, folder, u)
+            if not picked:
+                state.set_last_uid_max(account.id, folder, u)
+            elif deferred_uids is not None:
+                deferred_uids.append(u)
             continue
 
         total += size

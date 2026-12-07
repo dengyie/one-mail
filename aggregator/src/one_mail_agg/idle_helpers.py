@@ -7,6 +7,7 @@ from typing import Any
 
 from .config import AccountConfig
 from .oauth import normalize_provider
+from .token_store import _resolve_superseded_rt
 
 log = logging.getLogger("one-mail-agg")
 
@@ -24,12 +25,71 @@ def _folder_key(acc: AccountConfig) -> tuple[str, ...]:
     return tuple(str(folder).strip() for folder in (acc.folders or []))
 
 
+def _oauth_spec_key(oauth: Any):
+    if not isinstance(oauth, dict):
+        return oauth
+    # Rotate-on-use refresh_token is tracked separately so routine rotations update
+    # in place without tearing down healthy IDLE connections.
+    sanitized = {k: v for k, v in oauth.items() if k != "refresh_token"}
+    return json.dumps(sanitized, sort_keys=True, ensure_ascii=False)
+
+
+def _account_rt(acc: AccountConfig) -> str:
+    return str(acc.oauth.get("refresh_token") or "").strip() if isinstance(acc.oauth, dict) else ""
+
+
+def _is_external_rt_change(acc: AccountConfig, live_rt: str | None) -> bool:
+    new_rt = _account_rt(acc)
+    if not new_rt or new_rt == (live_rt or ""):
+        return False
+    if not live_rt:
+        return True
+    return _resolve_superseded_rt(acc.id, live_rt) != new_rt
+
+
+def _effective_sync_warning(warning: str | None, checked_folders, configured_folders, prev_error: str | None) -> str | None:
+    if warning is not None:
+        return warning
+    if checked_folders is not None and configured_folders:
+        if not (set(checked_folders) >= set(configured_folders)):
+            if isinstance(prev_error, str) and prev_error.startswith("folder sync failed this round:"):
+                return prev_error
+    return None
+
+
+def _join_stale_workers(to_join: list) -> set[str]:
+    still_alive: set[str] = set()
+    for aid, stale in to_join:
+        join_fn = getattr(stale, "join", None)
+        if callable(join_fn):
+            join_fn(timeout=1.0)
+        if stale.is_alive():
+            still_alive.add(aid)
+    return still_alive
+
+
+def _stale_worker_reason(aid: str, worker: Any, current_ids: set[str], now: float) -> str | None:
+    last_prog = getattr(worker, "last_progress_at", None)
+    idle_sec = float(getattr(worker, "idle_refresh_seconds", 30))
+    stalled = last_prog is not None and (now - last_prog) > max(600.0, 3.0 * idle_sec)
+    if aid not in current_ids:
+        return "removed from config"
+    if stalled:
+        return "stalled without progress"
+    if worker.is_stopped():
+        return "already stopped"
+    if not worker.is_alive():
+        return "thread not alive"
+    return None
+
+
+def _pop_worker_registries(aid: str, *maps: dict) -> None:
+    for m in maps:
+        m.pop(aid, None)
+
+
 def _worker_spec(acc: AccountConfig) -> tuple:
-    oauth_key = (
-        json.dumps(acc.oauth, sort_keys=True, ensure_ascii=False)
-        if isinstance(acc.oauth, dict)
-        else acc.oauth
-    )
+    oauth_key = _oauth_spec_key(acc.oauth)
     return (
         acc.host,
         acc.port,

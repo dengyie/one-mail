@@ -274,3 +274,34 @@ def test_fetch_huge_single_message_skipped(tmp_path, monkeypatch):
     msgs = fetch_new_messages(client, acc(), "INBOX", state)
     assert [m.uid for m in msgs] == [2, 3]
     assert state.get_last_uid("qq", "INBOX") >= 1
+
+
+def test_fetch_unsorted_uids_and_interleaved_oversize_defers_watermark(tmp_path, monkeypatch):
+    import pytest
+    from one_mail_agg import imap_base, sync as sync_mod
+    from one_mail_agg.config import Config
+
+    monkeypatch.setattr(imap_base, "MAX_SINGLE_BYTES", 1000)
+
+    class UnsortedOversizeClient(FakeClient):
+        def search(self, criteria, charset=None):
+            return [3, 1, 2]
+
+    state = SyncState(str(tmp_path / "st.json"))
+    client = UnsortedOversizeClient([1, 2, 3], sizes={1: 100, 2: 5000, 3: 100})
+    deferred = []
+    msgs = fetch_new_messages(client, acc(), "INBOX", state, deferred_uids=deferred)
+    assert [m.uid for m in msgs] == [1, 3]
+    # Normal UIDs picked first -> interleaved oversize UID 2 must not advance last_uid yet
+    assert state.get_last_uid("qq", "INBOX") == 0
+    assert deferred == [2]
+
+    # Case where oversize UID 3 trails UID 1 and upload fails -> UID 1 must NOT be skipped
+    state2 = SyncState(str(tmp_path / "st2.json"))
+    client2 = FakeClient([1, 2], sizes={1: 100, 2: 5000})
+    monkeypatch.setattr(sync_mod, "upload_emails", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("upload down")))
+    monkeypatch.setattr(sync_mod, "normalize_message", lambda raw, *a, **k: {"raw": raw.decode()})
+    monkeypatch.setattr(sync_mod, "maybe_sync_imap_folder_catalog", lambda *a, **k: 0)
+    with pytest.raises(RuntimeError, match="upload down"):
+        sync_mod.sync_imap(client2, Config(worker_base_url="https://w", admin_token="t", accounts=[]), acc(), state2)
+    assert state2.get_last_uid("qq", "INBOX") == 0

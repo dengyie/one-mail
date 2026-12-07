@@ -84,3 +84,15 @@ def test_aggregator_deploy_runs_functional_verify_script():
     assert "verify-deploy.sh" in workflow
     assert "user_accounts_loaded" in verify
     assert "http://127.0.0.1:39001/health" in verify
+
+
+def test_mail_parser_wasm_patch_applies_cleanly():
+    import subprocess
+    res = subprocess.run(
+        ["git", "apply", "--check", str(ROOT / ".github/config/mail-parser-wasm-worker.patch")],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+

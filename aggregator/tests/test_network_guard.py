@@ -120,7 +120,7 @@ def test_user_account_can_send_validates_smtp_target():
         assert_public_user_account(account)
 
 
-def test_user_account_proxy_policy_always_bypasses_dns(monkeypatch):
+def test_user_account_proxy_policy_always_requires_local_resolution_for_custom_hosts(monkeypatch):
     def poisoned_resolver(host, port, **kwargs):
         raise socket.gaierror("local DNS poisoned or unavailable")
     monkeypatch.setattr(socket, "getaddrinfo", poisoned_resolver)
@@ -134,7 +134,12 @@ def test_user_account_proxy_policy_always_bypasses_dns(monkeypatch):
         password="secret",
         proxy_policy="always",
     )
-    # Should not raise because proxy_policy="always" uses SOCKS5 remote domain addressing
+    # Non-allowlisted custom domains must resolve locally to prevent remote-DNS SSRF bypass
+    with pytest.raises(UnsafeMailTargetError) as exc_info:
+        assert_public_user_account(account)
+    assert exc_info.value.transient_dns is True
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: _fake_addr("93.184.216.34", 993))
     assert_public_user_account(account)
 
 

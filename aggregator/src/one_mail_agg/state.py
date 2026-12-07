@@ -48,6 +48,7 @@ class SyncState:
         self._lock = _lock_for_path(path)
         self._data = {"last_uid": {}, "uidvalidity": {}, "pop3_seen": {}, "fallback": {},
                       "per_account": {}}
+        self._persisted_sync_at: dict[str, float] = {}
         with self._lock:
             if os.path.exists(path):
                 with open(path, "r", encoding="utf-8") as f:
@@ -58,6 +59,12 @@ class SyncState:
                             shutil.copy2(path, f"{path}.corrupt")
                         except OSError:
                             pass
+            for aid, pa in (self._data.get("per_account") or {}).items():
+                if isinstance(pa, dict) and pa.get("last_sync_at"):
+                    try:
+                        self._persisted_sync_at[str(aid)] = float(pa["last_sync_at"])
+                    except (TypeError, ValueError):
+                        pass
                         self._data = {}
                     except OSError:
                         self._data = {}
@@ -252,17 +259,23 @@ class SyncState:
         last_error 必须随成功清除，否则恢复后的账号在健康页永远红色；
         last_sync_at 则保留为「最近成功同步」的唯一数据源——即使账号从未
         失败过也要落条目，否则全绿账号永远显示「从未同步」。
+        为避免健康账号高频 IDLE 心跳每 5~15 秒重写 state.json，仅当错误/退避状态
+        发生清除或距离上次持久化已超过 60 秒时才落盘。
         """
         now = float(now) if now is not None else time.time()
         with self._lock:
             pa = dict(self._data["per_account"].get(account_id) or {})
+            had_error = any(pa.get(k) for k in ("fail_count", "skip_until", "last_error", "error_kind"))
             pa.pop("fail_count", None)
             pa.pop("skip_until", None)
             pa.pop("last_error", None)
             pa.pop("error_kind", None)
             pa["last_sync_at"] = now
             self._data["per_account"][account_id] = pa
-            self._save_locked()
+            last_saved = self._persisted_sync_at.get(account_id)
+            if had_error or last_saved is None or (now - last_saved) >= 60.0:
+                self._save_locked()
+                self._persisted_sync_at[account_id] = now
 
     def get_error_state(self, account_id: str) -> dict:
         """健康快照用：返回该账号的错误/成功时间戳（无记录时全空）。"""

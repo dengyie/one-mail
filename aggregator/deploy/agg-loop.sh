@@ -52,5 +52,27 @@ PY
   fi
 fi
 
+_socks_target="${ONE_MAIL_SOCKS5_PROXY:-}"
+case "${_socks_target,,}" in
+  ""|direct|none|off) ;;
+  *)
+    if ! "$PY" - "$_socks_target" <<'PY'
+import socket, sys
+host, _, port = sys.argv[1].rpartition(":")
+host = host.strip().strip("[]").lower()
+if host in ("127.0.0.1", "localhost", "::1") and port.isdigit():
+    try:
+        with socket.create_connection((host, int(port)), timeout=2.0):
+            pass
+    except OSError:
+        sys.exit(1)
+PY
+    then
+      echo "[$(TS)] ERROR: local SOCKS5 proxy $_socks_target unreachable at startup; switching ONE_MAIL_SOCKS5_PROXY=direct" >> "$LOG"
+      export ONE_MAIL_SOCKS5_PROXY=direct
+    fi
+    ;;
+esac
+
 echo "[$(TS)] one-mail-agg daemon start: IMAP IDLE realtime + 60s fallback poll + 5s mutation drain" >> "$LOG"
 exec "$PY" -m one_mail_agg.main "$CONFIG" --daemon >> "$LOG" 2>&1

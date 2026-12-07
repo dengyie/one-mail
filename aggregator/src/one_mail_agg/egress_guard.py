@@ -164,8 +164,11 @@ def _resolve_and_validate(host: str, port: int) -> list[tuple[int, tuple]]:
 
     Raises EgressBlockedError when any resolved address is denied: a name
     that rebinding-flips between public and private answers must not get a
-    successful connect for the private answer.
+    successful connect for the private answer. An external hostname resolving to
+    loopback is always blocked even on allowlisted local proxy ports.
     """
+    normalized_host = host.strip().strip("[]").rstrip(".").lower()
+    explicit_localhost = normalized_host in ("localhost", "127.0.0.1", "::1")
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not infos:
         raise EgressBlockedError(f"{host}:{port}")
@@ -174,6 +177,8 @@ def _resolve_and_validate(host: str, port: int) -> list[tuple[int, tuple]]:
         ip = _validate_sockaddr(str(sockaddr[0]), port, family)
         if ip is None:
             continue
+        if ip.is_loopback and not explicit_localhost:
+            raise EgressBlockedError(f"{host}:{port} -> {ip}")
         if family == socket.AF_INET6:
             validated.append((family, (str(ip), sockaddr[1], sockaddr[2], sockaddr[3])))
         else:

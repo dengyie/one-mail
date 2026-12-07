@@ -5,6 +5,9 @@ on:
     tags:
       - "*"
 
+permissions:
+  contents: read
+
 jobs:
   build-frontend:
     runs-on: ubuntu-latest
@@ -145,7 +148,7 @@ jobs:
 
       - name: Upload Assets to Release
         run: |
-          gh release upload "${{ github.ref_name }}" \
+          gh release upload "$TAG_NAME" \
             artifacts/frontend/frontend.zip \
             artifacts/telegram-frontend/telegram-frontend.zip \
             artifacts/worker-js/worker.js \
@@ -153,3 +156,4 @@ jobs:
             --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}

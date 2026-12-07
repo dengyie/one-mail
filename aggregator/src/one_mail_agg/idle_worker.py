@@ -8,15 +8,10 @@ from imapclient import IMAPClient
 from .config import Config, AccountConfig
 from .d1_quota import D1QuotaGate
 from .idle_helpers import (
-    _enable_socket_keepalive,
-    _folder_key,
-    _idle_fingerprint,
-    _is_msa_like,
-    _is_netease,
-    _is_netease_rate_limit,
-    _is_qq_mail,
-    _reconnect_backoff,
-    _worker_spec,
+    _account_rt, _effective_sync_warning, _enable_socket_keepalive,
+    _folder_key, _idle_fingerprint, _is_external_rt_change, _is_msa_like,
+    _is_netease, _is_netease_rate_limit, _is_qq_mail, _join_stale_workers,
+    _pop_worker_registries, _reconnect_backoff, _stale_worker_reason, _worker_spec,
 )
 from .state import SyncState
 from .sync import sync_imap, sync_warning, default_client_factory
@@ -53,13 +48,13 @@ _idle_retry_after: dict[str, tuple[tuple, float]] = {}
 # worker——线程在 __init__ 冻结了 account 快照，do_sync 只会同步启动时的那些目录。
 _active_idle_folders: dict[str, tuple[str, ...]] = {}
 _active_idle_specs: dict[str, tuple] = {}
+_active_idle_rts: dict[str, str] = {}
 _lock = threading.Lock()
 
 
 def _stop_active_worker_locked(account_id: str) -> None:
     worker = _active_idle_workers.pop(account_id, None)
-    _active_idle_folders.pop(account_id, None)
-    _active_idle_specs.pop(account_id, None)
+    _pop_worker_registries(account_id, _active_idle_folders, _active_idle_specs, _active_idle_rts)
     if worker is not None:
         worker.stop()
 
@@ -207,7 +202,10 @@ class ImapIdleWorker(threading.Thread):
             # failure backoff and Worker last_sync_at/last_error semantics identical.
             self.state.record_success(self.account.id)
             synced = result.get("synced", 0)
-            self._report_status(sync_warning(result), force=(initial or synced > 0))
+            warning = _effective_sync_warning(
+                sync_warning(result), folders, self.account.folders, self._last_reported_error,
+            )
+            self._report_status(warning, force=(initial or synced > 0))
             return result
 
     def run(self):
@@ -218,8 +216,10 @@ class ImapIdleWorker(threading.Thread):
 
         while not self.is_stopped():
             if self.quota_gate is not None and self.quota_gate.paused_until() is not None:
+                self.last_progress_at = time.monotonic()
                 if self._stop_event.wait(min(30, self.idle_refresh_seconds)):
                     break
+                self.last_progress_at = time.monotonic()
                 continue
             if self.state.should_skip_account(self.account.id):
                 _, skip_until_ts = self.state.get_fail_state(self.account.id)
@@ -481,6 +481,7 @@ def stop_all_idle_workers(timeout: float = 5.0) -> None:
         _active_idle_workers.clear()
         _active_idle_folders.clear()
         _active_idle_specs.clear()
+        _active_idle_rts.clear()
 
 
 def ensure_idle_workers(config: Config, state: SyncState, accounts: list[AccountConfig],
@@ -495,16 +496,14 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
                 _active_idle_specs.pop(aid, None)
 
         for aid, worker in list(_active_idle_workers.items()):
-            last_prog = getattr(worker, "last_progress_at", None)
-            idle_sec = float(getattr(worker, "idle_refresh_seconds", 30))
-            stalled = last_prog is not None and (now - last_prog) > max(300.0, 3.0 * idle_sec)
-            if aid not in current_ids or worker.is_stopped() or not worker.is_alive() or stalled:
-                reason = ("removed from config" if aid not in current_ids
-                          else "stalled without progress" if stalled
-                          else "already stopped" if worker.is_stopped()
-                          else "thread not alive")
+            reason = _stale_worker_reason(aid, worker, current_ids, now)
+            if reason is not None:
                 log.info("stopping stale IDLE worker for account %s: %s", aid, reason)
-                _stop_active_worker_locked(aid)
+                if worker.is_alive():
+                    worker.stop()
+                    to_join.append((aid, worker))
+                else:
+                    _stop_active_worker_locked(aid)
 
         for registry in (_idle_unsupported, _idle_retry_after):
             for aid in list(registry):
@@ -516,29 +515,26 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
             spec = _worker_spec(acc)
             previous_folders = _active_idle_folders.get(acc.id)
             previous_spec = _active_idle_specs.get(acc.id)
+            ext_rt_changed = acc.id in _active_idle_workers and _is_external_rt_change(acc, _active_idle_rts.get(acc.id))
             if (previous_folders is not None and previous_folders != folders) or (
                 previous_spec is not None and previous_spec != spec
-            ):
+            ) or ext_rt_changed:
                 stale = _active_idle_workers.get(acc.id)
                 if stale is not None:
                     stale.stop()
                     to_join.append((acc.id, stale))
+            elif acc.id in _active_idle_workers:
+                rt = _account_rt(acc)
+                if rt:
+                    _active_idle_rts[acc.id] = rt
 
     # Perform blocking join() OUTSIDE _lock so status queries never stall.
-    still_alive: set[str] = set()
-    for aid, stale in to_join:
-        join_fn = getattr(stale, "join", None)
-        if callable(join_fn):
-            join_fn(timeout=1.0)
-        if stale.is_alive():
-            still_alive.add(aid)
+    still_alive = _join_stale_workers(to_join)
 
     with _lock:
         for aid, stale in to_join:
             if aid not in still_alive and _active_idle_workers.get(aid) is stale:
-                _active_idle_workers.pop(aid, None)
-                _active_idle_folders.pop(aid, None)
-                _active_idle_specs.pop(aid, None)
+                _pop_worker_registries(aid, _active_idle_workers, _active_idle_folders, _active_idle_specs, _active_idle_rts)
 
         for acc in accounts:
             if acc.id in still_alive:
@@ -592,3 +588,4 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
                 _active_idle_workers[acc.id] = worker
             _active_idle_folders[acc.id] = folders
             _active_idle_specs[acc.id] = spec
+            _active_idle_rts[acc.id] = _account_rt(acc)

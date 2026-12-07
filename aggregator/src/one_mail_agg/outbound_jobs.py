@@ -43,6 +43,8 @@ from .transport_retry import DIRECT_PROXIES, call_with_transport_retry, run_with
 log = logging.getLogger("one-mail-agg")
 
 OUTBOUND_CLAIM_LIMIT = 20
+REPORT_RESERVE_SECONDS = 15.0
+PRE_SEND_LEASE_RESERVE_SECONDS = REPORT_RESERVE_SECONDS + 5.0
 
 # Mirrors worker/src/core/outbound_mail.ts: outboundProviderSupportsAttachments.
 # These adapters have no attachment serialisation, so a job carrying files must
@@ -195,8 +197,13 @@ def execute_outbound(
             remaining_sec = float(lease_until_ms) / 1000.0 - time.time()
         except (TypeError, ValueError):
             remaining_sec = None
-        if remaining_sec is not None and remaining_sec < 2.0:
+        if remaining_sec is not None and remaining_sec < PRE_SEND_LEASE_RESERVE_SECONDS:
             raise OutboundOutcomeUnknown("outbound lease nearly expired before send")
+    try:
+        if int(job.get("attempts") or 1) > 1:
+            payload["_is_retry"] = True
+    except (TypeError, ValueError):
+        pass
     if source in ("imap_qq", "imap_163", "imap_custom"):
         # App-password SMTP send with sent-folder reconciliation on ambiguity.
         provider_id = send_with_reconcile(account, payload, config)
@@ -302,8 +309,14 @@ def process_outbound_jobs(config: Config, *, limit: int = OUTBOUND_CLAIM_LIMIT) 
             except OutboundUnsupported as error:
                 status, report = "unsupported", {"error": str(error)}
             except (OutboundIdentityError, OutboundSendError,
-                    OutboundAttachmentUnavailable, UnsafeMailTargetError) as error:
+                    OutboundAttachmentUnavailable) as error:
                 status, report = "failed", {"error": str(error)}
+            except UnsafeMailTargetError as error:
+                if getattr(error, "transient_dns", False):
+                    status = "retry"
+                    report = {"error": str(error), "retry_after_ms": queue_retry_backoff_ms(job)}
+                else:
+                    status, report = "failed", {"error": str(error)}
             except Exception as error:
                 status, report = "failed", {"error": str(error)}
                 if _retryable(error):

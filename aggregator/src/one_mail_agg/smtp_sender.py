@@ -85,7 +85,14 @@ class _ProxySMTP_SSL(smtplib.SMTP_SSL):
     def _get_socket(self, host, port, timeout):
         p_host, p_port = (self.proxy_host, self.proxy_port) if self.proxy_host else get_socks5_proxy()
         raw = create_socks5_socket(p_host, p_port, host, port, timeout)
-        return self.context.wrap_socket(raw, server_hostname=host)
+        try:
+            return self.context.wrap_socket(raw, server_hostname=host)
+        except Exception:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
 
 
 class _ProxySMTP(smtplib.SMTP):
@@ -171,6 +178,43 @@ def _attachment_filename(value) -> str:
     return _single_header(value) or "attachment"
 
 
+def deterministic_message_id(payload: dict) -> str | None:
+    """Compute a deterministic RFC822 Message-ID when idempotency seed is present."""
+    from_addr = str(payload.get("from_addr") or "").strip()
+    domain = from_addr.partition("@")[2] or None
+    idem_seed = payload.get("job_id") or payload.get("id") or payload.get("idempotency_key")
+    if isinstance(idem_seed, str) and idem_seed.strip():
+        digest = hashlib.sha256(idem_seed.strip().encode("utf-8")).hexdigest()[:24]
+        return f"<om-{digest}@{domain or 'one-mail.local'}>"
+    return None
+
+
+def classify_smtp_failures(failures: dict, label: str = "SMTP") -> OutboundSendError | OutboundOutcomeUnknown:
+    """Classify smtplib per-recipient failure codes: all-4xx is retryable; any 5xx is terminal."""
+    codes = [code for _addr, (code, _msg) in failures.items() if isinstance(code, int)]
+    rejected = ", ".join(
+        f"{addr}: ({code}, {msg.decode(errors='replace') if isinstance(msg, (bytes, bytearray)) else msg})"
+        for addr, (code, msg) in failures.items()
+    )
+    if codes and all(400 <= code < 500 for code in codes):
+        return OutboundOutcomeUnknown(f"{label} temporary recipient deferral: {rejected}")
+    return OutboundSendError(f"{label} send rejected for recipients: {rejected}")
+
+
+def classify_smtp_refused(account_id: str, error: Exception, label: str = "SMTP") -> OutboundSendError | OutboundOutcomeUnknown:
+    """Classify SMTPSenderRefused / SMTPRecipientsRefused / SMTPDataError into retryable 4xx vs terminal 5xx."""
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        recips = getattr(error, "recipients", None) or {}
+        codes = [val[0] for val in recips.values() if isinstance(val, (tuple, list)) and val and isinstance(val[0], int)]
+        if codes and all(400 <= code < 500 for code in codes):
+            return OutboundOutcomeUnknown(f"{label} temporary refusal for {account_id}: {error}")
+        return OutboundSendError(f"{label} send refused for {account_id}: {error}")
+    code = getattr(error, "smtp_code", None)
+    if isinstance(code, int) and 400 <= code < 500:
+        return OutboundOutcomeUnknown(f"{label} temporary error ({code}) for {account_id}: {error}")
+    return OutboundSendError(f"{label} send refused for {account_id}: {error}")
+
+
 def build_outbound_mime(payload: dict) -> EmailMessage:
     """Construct an RFC 5322 MIME message from the outbound job payload."""
     # Safety valve for version skew: a newer Worker may enqueue attachments that
@@ -194,12 +238,7 @@ def build_outbound_mime(payload: dict) -> EmailMessage:
     msg["Date"] = localtime()
     from_addr = str(payload.get("from_addr") or "").strip()
     domain = from_addr.partition("@")[2] or None
-    idem_seed = payload.get("job_id") or payload.get("id") or payload.get("idempotency_key")
-    if isinstance(idem_seed, str) and idem_seed.strip():
-        digest = hashlib.sha256(idem_seed.strip().encode("utf-8")).hexdigest()[:24]
-        msg["Message-ID"] = f"<om-{digest}@{domain or 'one-mail.local'}>"
-    else:
-        msg["Message-ID"] = make_msgid(domain=domain)
+    msg["Message-ID"] = deterministic_message_id(payload) or make_msgid(domain=domain)
     in_reply_to = _single_header(payload.get("in_reply_to"))
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
@@ -256,11 +295,7 @@ def send_smtp_message(account: AccountConfig, payload: dict) -> str | None:
         client.login(account.username, account.password)
         failures = client.send_message(msg, account.username, payload.get("to_addr") or "")
         if failures:
-            rejected = ", ".join(
-                f"{addr}: ({code}, {msg.decode(errors='replace')})"
-                for addr, (code, msg) in failures.items()
-            )
-            raise OutboundSendError(f"SMTP send rejected for recipients: {rejected}")
+            raise classify_smtp_failures(failures, "SMTP")
     except OutboundOutcomeUnknown:
         raise
     except OutboundUnsupported:
@@ -270,7 +305,7 @@ def send_smtp_message(account: AccountConfig, payload: dict) -> str | None:
     except (smtplib.SMTPAuthenticationError, smtplib.SMTPHeloError) as error:
         raise OutboundIdentityError(f"SMTP auth/HELO failed for {account.id}: {error}") from error
     except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError) as error:
-        raise OutboundSendError(f"SMTP send refused for {account.id}: {error}") from error
+        raise classify_smtp_refused(account.id, error, "SMTP") from error
     except smtplib.SMTPException as error:
         # Any other SMTP error after DATA may have committed the message.
         # The provider has no obligation to report idempotency after a soft
@@ -400,7 +435,11 @@ def reconcile_sent_folder(
         client.select_folder(folder, readonly=True)
         subject = str(payload.get("subject") or "").strip()
         expected_to = str(payload.get("to_addr") or "").strip()
-        expected_msgid = str(payload.get("message_id") or "").strip()
+        expected_msgid = (
+            str(payload.get("message_id") or "").strip()
+            or (deterministic_message_id(payload) or "")
+        )
+        strict_msgid = bool(expected_msgid and (payload.get("job_id") or payload.get("id") or payload.get("idempotency_key")))
         since_date = (datetime.now(timezone.utc) - timedelta(days=1)).date()
         # IMAP SEARCH defaults to US-ASCII on many servers (QQ/163/etc.); never emit
         # raw non-ASCII SUBJECT criteria, and prefer exact ASCII Message-ID first.
@@ -422,6 +461,14 @@ def reconcile_sent_folder(
                 continue
             envelope = data.get(b"ENVELOPE", b"")
             if hasattr(envelope, "subject"):
+                if strict_msgid and hasattr(envelope, "message_id"):
+                    env_msgid = _dec_header(getattr(envelope, "message_id", None)).strip()
+                    if not env_msgid or env_msgid.lower() != expected_msgid.lower():
+                        continue
+                elif expected_msgid and getattr(envelope, "message_id", None):
+                    env_msgid = _dec_header(getattr(envelope, "message_id", None)).strip()
+                    if env_msgid and env_msgid.lower() != expected_msgid.lower():
+                        continue
                 if not _envelope_matches_recipient(envelope, expected_to):
                     continue
                 env_subject = _dec_header(getattr(envelope, "subject", ""))
@@ -455,11 +502,20 @@ def send_with_reconcile(
 ) -> str | None:
     """Send and, if the outcome is ambiguous, reconcile the Sent folder.
 
-    This is the safe, idempotent wrapper for executing one outbound send. It
-    catches OutboundOutcomeUnknown, runs reconciliation, and either returns the
-    reconciled provider message id (touch a failed outcome to succeeded) or
-    leaves the outcome unknown for the process layer to retry.
+    This is the safe, idempotent wrapper for executing one outbound send. On
+    retried leases it reconciles the Sent folder first before sending again; it
+    also catches OutboundOutcomeUnknown, runs reconciliation, and returns the
+    reconciled provider message id or leaves the outcome unknown for retry.
     """
+    if payload.get("_is_retry"):
+        try:
+            reconciled = reconcile_sent_folder(account, payload, config)
+        except ReconcileError as error:
+            raise OutboundOutcomeUnknown(
+                f"pre-send sent reconciliation failed for {account.id}: {error}") from None
+        if reconciled is not None:
+            log.info("Outbound pre-send reconciled: account=%s message=%s", account.id, reconciled)
+            return reconciled
     try:
         return send_smtp_message(account, payload)
     except OutboundOutcomeUnknown as original:

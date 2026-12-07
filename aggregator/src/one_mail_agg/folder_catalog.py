@@ -10,6 +10,7 @@ from urllib.parse import quote
 import requests
 
 from .config import AccountConfig, Config
+from .transport_retry import request_with_proxy_fallback
 from .uploader import quota_retry_at, upload_folders
 
 log = logging.getLogger("one-mail-agg")
@@ -126,7 +127,7 @@ def discover_graph_folders(access_token: str, account: AccountConfig) -> list[di
     while queue and len(rows) < _MAX_GRAPH_FOLDERS:
         url = queue.pop(0)
         while url and len(rows) < _MAX_GRAPH_FOLDERS:
-            response = requests.get(url, headers=headers, timeout=30)
+            response = request_with_proxy_fallback(requests.get, url, headers=headers, timeout=30)
             response.raise_for_status()
             payload = response.json()
             values = payload.get("value", []) if isinstance(payload, dict) else []

@@ -151,3 +151,27 @@ def test_report_refresh_token_retries_connection_error_then_recovers(monkeypatch
 
 def test_make_rotated_callback_none_config():
     assert make_rotated_callback(None, object()) is None
+
+
+def test_wal_chained_prev_rt_and_409_discard_and_oserror(tmp_path, monkeypatch):
+    cfg = type("C", (), {"state_path": str(tmp_path / "state.json"),
+                         "worker_base_url": "https://w", "admin_token": "t"})()
+    token_store._record_wal_rt(cfg, "acc-1", "rt-2", prev_rt="rt-1")
+    token_store._record_wal_rt(cfg, "acc-1", "rt-3", prev_rt="rt-2")
+    entry = token_store._load_wal(token_store._wal_path(cfg))["acc-1"]
+    assert entry == {"rt": "rt-3", "prev_rt": "rt-1"}
+
+    captured_jsons = []
+    monkeypatch.setattr(token_store.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        token_store.requests, "post",
+        lambda url, json=None, headers=None, timeout=0, **kw: captured_jsons.append(json) or _Resp(409),
+    )
+    flushed = token_store.flush_pending_rt_writebacks(cfg)
+    assert flushed == 0
+    assert captured_jsons[0] == {"refresh_token": "rt-3", "expected_prev_rt": "rt-1"}
+    assert "acc-1" not in token_store._load_wal(token_store._wal_path(cfg))
+
+    monkeypatch.setattr(token_store.os, "open", lambda *a, **k: (_ for _ in ()).throw(OSError("ro fs")))
+    with pytest.raises(OSError, match="ro fs"):
+        token_store._record_wal_rt(cfg, "acc-2", "rt-x", prev_rt="rt-0")
