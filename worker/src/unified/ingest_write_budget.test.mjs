@@ -110,9 +110,9 @@ for (const providerFolderId of [null, 'stable-folder']) {
         assert.equal(sqlite.prepare("SELECT seq FROM sqlite_sequence WHERE name='mail_account_folders'").get().seq, sequence);
         await upsertFolders(c, [{ ...folder, display_name: 'Renamed Inbox', uidvalidity: 11 }]);
         assert.equal(sqlite.prepare('SELECT display_name,uidvalidity FROM mail_account_folders').get().uidvalidity, 11);
-        t.mock.method(Date, 'now', () => NOW + 360_000);
+        t.mock.method(Date, 'now', () => NOW + 3_660_000);
         await upsertFolders(c, [{ ...folder, display_name: 'Renamed Inbox', uidvalidity: 11 }]);
-        assert.equal(sqlite.prepare('SELECT last_sync_at FROM mail_account_folders').get().last_sync_at, NOW + 360_000);
+        assert.equal(sqlite.prepare('SELECT last_sync_at FROM mail_account_folders').get().last_sync_at, NOW + 3_660_000);
         sqlite.prepare("UPDATE mail_account_folders SET last_error='previous failure'").run();
         await upsertFolders(c, [{ ...folder, display_name: 'Renamed Inbox', folder_type: 'custom', uidvalidity: null }]);
         const row = sqlite.prepare('SELECT last_error,folder_type,uidvalidity FROM mail_account_folders').get();

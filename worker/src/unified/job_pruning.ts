@@ -23,7 +23,7 @@ const DEFAULT_TERMINAL_RETENTION_DAYS = 30;
 const DEFAULT_PRUNE_BATCH = 500;
 
 const MUTATION_TERMINAL_STATUSES = "('succeeded', 'failed', 'unsupported', 'superseded')";
-const OUTBOUND_TERMINAL_STATUSES = "('succeeded', 'failed', 'unsupported')";
+const OUTBOUND_TERMINAL_STATUSES = "('succeeded', 'failed', 'unsupported', 'superseded')";
 
 function deletedRows(result: D1Result<unknown>): number {
     return Number((result.meta as { changes?: number } | undefined)?.changes ?? 0);

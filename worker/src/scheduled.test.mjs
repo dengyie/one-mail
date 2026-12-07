@@ -13,7 +13,7 @@ registerHooks({ resolve(specifier, context, next) {
             "./models": "export const CleanupSettings={}",
             "./admin_api/cleanup_api": "export const executeCustomSqlCleanup=async()=>{}",
             "./mails_api/send_mail_limit_utils": "export const reconcileSendMailLimitReservations=async()=>{throw new Error('sendbox forbidden')};export const countUnknownSendMailReservations=async()=>0",
-            "./unified/retention": "export const purgeOldEmailBodies=async()=>{globalThis.shardCronScans++;if(globalThis.shardCronFailure)throw new Error('retention failed');return{purged:0}};export const cleanupReadEmails=async()=>{globalThis.shardCronScans++;return{deleted:0}}",
+            "./unified/retention": "export const purgeOldEmailBodies=async()=>{globalThis.shardCronScans++;if(globalThis.shardCronFailure)throw new Error('retention failed');return{purged:0}};export const purgeLegacyEmailHeaders=async()=>({purged:0,limited:false});export const cleanupReadEmails=async()=>{globalThis.shardCronScans++;return{deleted:0}};export const cleanupMirroredRawMails=async()=>({deleted:0,limited:false})",
             "./unified/mirror_jobs.ts": "export const reconcileUnifiedMirrorJobs=async()=>0;export const processUnifiedMirrorJobs=async()=>({succeeded:0,retried:0,dropped:0})",
         };
         if (replacements[specifier]) return { url: `data:text/javascript,${encodeURIComponent(replacements[specifier])}`, shortCircuit: true };
@@ -85,5 +85,18 @@ test("live peer lock prevents scans and is not deleted by this cron", async () =
     await scheduled({}, f.env, {});
     assert.equal(globalThis.shardCronScans, 0);
     assert.equal(f.sqlite.prepare("SELECT owner FROM scheduled_locks").get().owner, "peer");
+    f.sqlite.close();
+});
+test("cooldown exit never touches scheduled_locks", async () => {
+    const f = fixture();
+    await f.env.KV.put("one-mail:retention:last-success:shard1", String(Date.now()));
+    let dbCalls = 0;
+    const origPrepare = f.env.DB.prepare;
+    f.env.DB.prepare = (sql) => {
+        if (/scheduled_locks/i.test(sql)) dbCalls++;
+        return origPrepare(sql);
+    };
+    await scheduled({}, f.env, {});
+    assert.equal(dbCalls, 0);
     f.sqlite.close();
 });

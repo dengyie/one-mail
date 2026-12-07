@@ -145,22 +145,32 @@ def test_discover_graph_folders_rejects_untrusted_pagination_host(monkeypatch):
 
 def test_imap_catalog_sync_is_throttled_and_uploads(monkeypatch):
     catalog._last_attempt.clear()
+    catalog._last_uploaded.clear()
     discovered = [{
         "account_id": "imap-1", "provider": "imap", "canonical_name": "INBOX",
     }]
     uploads = []
-    monkeypatch.setattr(catalog, "discover_imap_folders", lambda client, account: discovered)
+    monkeypatch.setattr(catalog, "discover_imap_folders", lambda client, account: list(discovered))
     monkeypatch.setattr(catalog, "upload_folders", lambda config, rows: uploads.append(rows) or {"folders_upserted": len(rows)})
 
     account = _imap_account()
     assert catalog.maybe_sync_imap_folder_catalog(object(), _config(), account, now=10) == 1
     assert catalog.maybe_sync_imap_folder_catalog(object(), _config(), account, now=100) == 0
-    assert catalog.maybe_sync_imap_folder_catalog(object(), _config(), account, now=311) == 1
-    assert uploads == [discovered, discovered]
+    # Unchanged folder digest after 3600s discovery interval does NOT re-upload before 6h heartbeat.
+    assert catalog.maybe_sync_imap_folder_catalog(object(), _config(), account, now=3700) == 1
+    assert len(uploads) == 1
+    # Changed folder set uploads immediately on next discovery window.
+    discovered.append({"account_id": "imap-1", "provider": "imap", "canonical_name": "Spam", "folder_type": "spam"})
+    assert catalog.maybe_sync_imap_folder_catalog(object(), _config(), account, now=7400) == 2
+    assert len(uploads) == 2
+    # 6h heartbeat uploads unchanged catalog once.
+    assert catalog.maybe_sync_imap_folder_catalog(object(), _config(), account, now=7400 + 21600) == 2
+    assert len(uploads) == 3
 
 
 def test_graph_catalog_failure_is_best_effort_and_throttled(monkeypatch):
     catalog._last_attempt.clear()
+    catalog._last_uploaded.clear()
     attempts = []
 
     def fail(token, account):

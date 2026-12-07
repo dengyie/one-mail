@@ -213,7 +213,7 @@ def test_fresh_schema_contains_identity_model_and_cursor_indexes():
         "idx_emails_source_key_uq",
         "idx_emails_provider_message_uq",
         "idx_emails_account_order_cursor",
-        "idx_emails_account_folder_order_cursor",
+        "idx_emails_starred_order_cursor",
     } <= _indexes(db, "emails")
     assert _columns(db, "mail_account_folders") >= {
         "id", "mail_account_id", "provider", "provider_folder_id", "canonical_name", "folder_type",

@@ -34,6 +34,9 @@ const MUTATION_INDEX_STATEMENTS = [
         ON mail_mutation_jobs(email_id, operation, created_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_mail_mutation_jobs_account
         ON mail_mutation_jobs(account_id, status, created_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_mail_mutation_jobs_terminal
+        ON mail_mutation_jobs(COALESCE(completed_at, updated_at))
+        WHERE status IN ('succeeded', 'failed', 'unsupported', 'superseded')`,
 ];
 
 const LEGACY_REBUILD_STATEMENTS = [

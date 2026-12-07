@@ -4,7 +4,12 @@ import { CONSTANTS } from './constants'
 import { getJsonSettingStrict } from './utils';
 import { CleanupSettings } from './models';
 import { executeCustomSqlCleanup } from './admin_api/cleanup_api';
-import { cleanupReadEmails, purgeOldEmailBodies } from './unified/retention';
+import {
+    cleanupMirroredRawMails,
+    cleanupReadEmails,
+    purgeLegacyEmailHeaders,
+    purgeOldEmailBodies,
+} from './unified/retention';
 import { pruneTerminalJobs } from './unified/job_pruning';
 import { reconcileSendMailLimitReservations, countUnknownSendMailReservations } from './mails_api/send_mail_limit_utils';
 import { isShardMode, resolveShardId } from './core/d1_quota.ts';
@@ -91,44 +96,45 @@ export async function scheduled(event: ScheduledEvent, env: Bindings, ctx: any) 
             console.error("one-mail d1 backup failed", error);
         }
     }
+    if (!shardMode) {
+        try {
+            const quota = await reconcileSendMailLimitReservations(env);
+            const unknown = await countUnknownSendMailReservations(env.DB);
+            if (quota.released > 0 || quota.purged > 0 || unknown > 0) {
+                console.log("one-mail send quota reconciliation:", JSON.stringify({ ...quota, unknown }));
+            }
+            if (unknown > 0) {
+                console.warn("one-mail has provider delivery outcomes requiring confirmation", { unknown });
+            }
+        } catch (error) {
+            console.error("one-mail send quota reconciliation failed", error);
+        }
+    }
+
+    // Check KV + 6h cooldown BEFORE acquiring scheduled_locks so 35/36 cron
+    // ticks do not spend D1 rows_written locking and unlocking only to exit on cooldown.
+    if (!env.KV) {
+        console.error("one-mail retention skipped (KV binding is required)");
+        return;
+    }
+    const now = Date.now();
+    const lastSuccess = Number(await env.KV.get(names.success) || 0);
+    const lastAttempt = Number(await env.KV.get(names.attempt) || 0);
+    const lastRun = Math.max(
+        Number.isFinite(lastSuccess) && lastSuccess > 0 ? lastSuccess : 0,
+        Number.isFinite(lastAttempt) && lastAttempt > 0 ? lastAttempt : 0,
+    );
+    if (lastRun > 0 && now - lastRun < RETENTION_COOLDOWN_MS) {
+        console.log("one-mail retention skipped (cooldown)");
+        return;
+    }
+
     const owner = await acquireRetentionLock(env, names.lock);
     if (!owner) {
         console.log("one-mail retention skipped (lock held or migration pending)");
         return;
     }
     try {
-        if (!shardMode) {
-            try {
-                const quota = await reconcileSendMailLimitReservations(env);
-                const unknown = await countUnknownSendMailReservations(env.DB);
-                if (quota.released > 0 || quota.purged > 0 || unknown > 0) {
-                    console.log("one-mail send quota reconciliation:", JSON.stringify({ ...quota, unknown }));
-                }
-                if (unknown > 0) {
-                    console.warn("one-mail has provider delivery outcomes requiring confirmation", { unknown });
-                }
-            } catch (error) {
-                console.error("one-mail send quota reconciliation failed", error);
-            }
-        }
-
-        // Without a durable success marker, fail closed instead of running an
-        // expensive retention scan on every ten-minute cron invocation.
-        if (!env.KV) {
-            console.error("one-mail retention skipped (KV binding is required)");
-            return;
-        }
-        const now = Date.now();
-        const lastSuccess = Number(await env.KV.get(names.success) || 0);
-        const lastAttempt = Number(await env.KV.get(names.attempt) || 0);
-        const lastRun = Math.max(
-            Number.isFinite(lastSuccess) && lastSuccess > 0 ? lastSuccess : 0,
-            Number.isFinite(lastAttempt) && lastAttempt > 0 ? lastAttempt : 0,
-        );
-        if (lastRun > 0 && now - lastRun < RETENTION_COOLDOWN_MS) {
-            console.log("one-mail retention skipped (cooldown)");
-            return;
-        }
         // Record the attempt before any expensive work. If a cleanup path
         // fails, the marker remains and prevents a ten-minute cron from
         // repeatedly consuming D1 quota until the next retry window.
@@ -136,8 +142,18 @@ export async function scheduled(event: ScheduledEvent, env: Bindings, ctx: any) 
 
         const p = await purgeOldEmailBodies(env, 30, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
         console.log("one-mail body retention purge:", JSON.stringify(p));
+        const lh = await purgeLegacyEmailHeaders(env, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
+        if (lh.purged > 0) {
+            console.log("one-mail legacy header purge:", JSON.stringify(lh));
+        }
         const r = await cleanupReadEmails(env, 90, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
         console.log("one-mail retention cleanup:", JSON.stringify(r));
+        if (!shardMode) {
+            const rm = await cleanupMirroredRawMails(env, 60, RETENTION_BATCH_LIMIT, RETENTION_MAX_BATCHES);
+            if (rm.deleted > 0) {
+                console.log("one-mail raw_mails retention cleanup:", JSON.stringify(rm));
+            }
+        }
 
         // Terminal job rows used to accumulate forever. Same bounded six-hour
         // window as the mail retention above, so a cron tick can never turn into

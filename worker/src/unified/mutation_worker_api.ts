@@ -113,9 +113,10 @@ export const claimMutationJobs = async (c: Context<HonoCustomType>) => {
                  WHERE p.email_id = ? AND p.status = 'processing'
             )`,
     ).bind(leaseToken, leaseUntil, now, candidate.id, now, candidate.email_id));
-    if (claimStatements.length) {
-        await c.env.DB.batch(claimStatements);
+    if (!claimStatements.length) {
+        return c.json({ jobs: [], lease_until: leaseUntil });
     }
+    await c.env.DB.batch(claimStatements);
 
     const claimed = await c.env.DB.prepare(
         `SELECT id, email_id, account_id, source, to_addr, provider, operation, desired_value,

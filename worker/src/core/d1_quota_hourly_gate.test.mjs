@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { recordD1Quota, resetD1QuotaStateForTests } from "./d1_quota.ts";
+import { recordD1Quota, resetD1QuotaStateForTests, viewD1Quota } from "./d1_quota.ts";
 import { D1_ROWS_READ_HOURLY_LIMIT } from "./d1_quota_limits.ts";
 import {
     D1HourlyReadBudgetError,
@@ -257,9 +257,78 @@ test("batch counts each statement meta once and consumes one gate check", async 
     const statements = [env.DB.prepare("a"), env.DB.prepare("b")];
     await env.DB.batch(statements);
     const gate = peekHourlyGateState();
+    // Wait/check: also reset lastKnownCoordinatorHour? Let's ensure test resets via resetD1QuotaStateForTests.
     assert.equal(gate.used, 20); // 2 statements x 10 rows_read, no double counting
     assert.equal(db.batchesRun(), 1);
     // The wrapped statements handed to batch() must be unwrapped to the raw
     // prepared statements the platform expects.
     assert.equal(db.batchesRun(), 1);
+});
+
+test("concurrent Promise.all reads coalesce into a single DO reserve without leaking", async () => {
+    clockRef.value = HOUR0 + 1_000;
+    resetD1QuotaStateForTests(fakeClock());
+    const stub = coordinatorStub();
+    let reserveCalls = 0;
+    const origFetch = stub.fetch.bind(stub);
+    const countingStub = {
+        async fetch(req, init) {
+            const clone = req.clone ? req.clone() : req;
+            try {
+                const body = await clone.json();
+                if (body?.action === "reserve") reserveCalls += 1;
+            } catch { /* ignore non-JSON test request */ }
+            return origFetch(req, init);
+        },
+    };
+    const env = { D1_QUOTA_COORDINATOR: { getByName: () => countingStub } };
+    await Promise.all([
+        acquireHourlyReadAllowance(env),
+        acquireHourlyReadAllowance(env),
+        acquireHourlyReadAllowance(env),
+        acquireHourlyReadAllowance(env),
+    ]);
+    assert.equal(reserveCalls, 1);
+    const { payload } = await reserveViaDo(stub, {
+        action: "reserve", shard_id: "primary", hour_key: "2026-11-19T08",
+        rows_read: D1_ROWS_READ_HOURLY_LIMIT, now: clockRef.value,
+    });
+    assert.equal(payload.granted, D1_ROWS_READ_HOURLY_LIMIT - 1_000);
+});
+
+test("multi-statement batch issues at most one coordinator record call after execution", async () => {
+    clockRef.value = HOUR0 + 1_000;
+    resetD1QuotaStateForTests(fakeClock());
+    const stub = coordinatorStub();
+    let reserveCalls = 0;
+    const origFetch = stub.fetch.bind(stub);
+    const countingStub = {
+        async fetch(req, init) {
+            const clone = req.clone ? req.clone() : req;
+            try {
+                const body = await clone.json();
+                if (body?.action === "reserve") reserveCalls += 1;
+            } catch { /* ignore non-JSON test request */ }
+            return origFetch(req, init);
+        },
+    };
+    const db = fakeD1();
+    const env = attachD1Quota({ DB: db, D1_QUOTA_COORDINATOR: { getByName: () => countingStub } });
+    const statements = Array.from({ length: 10 }, (_, i) => env.DB.prepare(`select ${i}`));
+    await env.DB.batch(statements);
+    // 1 acquire reserve + 1 combined slop release = 2 DO calls (never 10+1).
+    assert.equal(reserveCalls, 2);
+});
+
+test("viewD1Quota reflects coordinator hourly usage on a fresh isolate", async () => {
+    clockRef.value = HOUR0 + 1_000;
+    resetD1QuotaStateForTests(fakeClock());
+    const stub = coordinatorStub();
+    await reserveViaDo(stub, {
+        action: "reserve", shard_id: "primary", hour_key: "2026-11-19T08",
+        rows_read: 42_000, now: clockRef.value,
+    });
+    const view = await viewD1Quota({ D1_QUOTA_COORDINATOR: { getByName: () => stub } });
+    assert.equal(view.hour_key, "2026-11-19T08");
+    assert.equal(view.rows_read_hour, 42_000);
 });

@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import { checkRowAccess } from "./auth_scope.ts";
+import { clearMetaOptionsCache } from "./extra_endpoints.ts";
 import { resolveMoveTarget, type UnifiedFolderRow } from "./folders.ts";
 import {
     boundedText,
@@ -215,12 +216,14 @@ export const deleteEmail = async (c: Context<HonoCustomType>) => {
     if (!support.ok) return unsupportedResponse(c, support, "delete");
     if (support.provider === "native") {
         await c.env.DB.prepare(`DELETE FROM emails WHERE id = ?`).bind(row.id).run();
-        await c.env.DB.prepare(`DELETE FROM raw_mails WHERE message_id = ?`).bind(row.id).run()
+        await c.env.DB.prepare(`DELETE FROM raw_mails WHERE unified_id = ? OR message_id = ?`)
+            .bind(row.id, row.id).run()
             .catch((error) => {
                 if (!/no such table:\s*raw_mails/i.test(String(error))) {
                     console.warn("failed to delete raw_mails row during native delete", error);
                 }
             });
+        clearMetaOptionsCache(c.env.DB);
         return c.json({ ok: true, status: "succeeded", operation: "delete", deleted: true });
     }
     return queueExternalMutation(c, row, support.provider, "delete", null);

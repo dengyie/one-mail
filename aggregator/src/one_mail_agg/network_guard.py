@@ -17,7 +17,9 @@ from .proxy_client import is_overseas_imap_host, is_overseas_smtp_host, should_u
 
 
 class UnsafeMailTargetError(ValueError):
-    pass
+    def __init__(self, message: str, *, transient_dns: bool = False):
+        super().__init__(message)
+        self.transient_dns = transient_dns
 
 
 # IANA-reserved names used by tests/docs never resolve publicly.  Treating them
@@ -87,9 +89,9 @@ def _resolved_ips(host: str, port: int) -> Iterable[ipaddress._BaseAddress]:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        raise UnsafeMailTargetError("mail target did not resolve") from exc
+        raise UnsafeMailTargetError("mail target did not resolve", transient_dns=True) from exc
     if not infos:
-        raise UnsafeMailTargetError("mail target did not resolve")
+        raise UnsafeMailTargetError("mail target did not resolve", transient_dns=True)
     seen = set()
     for _family, _socktype, _proto, _canonname, sockaddr in infos:
         raw = sockaddr[0]
@@ -146,6 +148,11 @@ def assert_public_mail_host(host: str, port: int, proxy_policy: str = "auto") ->
 
 def assert_public_user_account(account: AccountConfig) -> None:
     """Validate every network destination a user account may connect to."""
+    # REST-only providers (Agently, Microsoft Graph) talk to fixed HTTPS API
+    # endpoints and never dial user-supplied IMAP/POP3/SMTP hostnames.
+    if getattr(account, "source", None) in ("agently", "graph_outlook"):
+        return
+
     policy = getattr(account, "proxy_policy", "auto")
     assert_public_mail_host(account.host, account.port, policy)
 
@@ -153,7 +160,14 @@ def assert_public_user_account(account: AccountConfig) -> None:
         pop3_host = account.resolve_pop3_host()
         pop3_port = account.resolve_pop3_port()
         if (pop3_host.rstrip(".").lower(), pop3_port) != (account.host.rstrip(".").lower(), account.port):
-            assert_public_mail_host(pop3_host, pop3_port, policy)
+            try:
+                assert_public_mail_host(pop3_host, pop3_port, policy)
+            except UnsafeMailTargetError as exc:
+                # A custom domain with auto protocol may lack a pop.* DNS record;
+                # only transient DNS absence is ignored on derived auto targets,
+                # while explicit pop3 mode or private-IP/bad-shape targets still fail.
+                if not (account.protocol == "auto" and exc.transient_dns):
+                    raise
 
     if getattr(account, "can_send", False):
         smtp_h, smtp_p, _ = account.resolve_smtp_endpoint()

@@ -1,4 +1,6 @@
 import sys
+import json
+import os
 import threading
 import time
 import logging
@@ -18,6 +20,7 @@ from .remote_accounts import fetch_user_accounts, report_sync_status
 from .uploader import quota_retry_at
 from .d1_quota import D1QuotaGate, batch_quota_retry_at
 from .idle_worker import (
+    _D1_STATUS_HEARTBEAT_SECONDS,
     ensure_idle_workers,
     is_idle_worker_active,
     is_idle_worker_degraded,
@@ -50,36 +53,71 @@ _STOCK_TIME_SLEEP = time.sleep
 
 
 NETWORK_POLICY_ERROR = "mail target rejected by network policy"
+_PROCESS_STARTED_AT = time.time()
+_STOCK_FETCH_USER_ACCOUNTS = fetch_user_accounts
+_OUTLOOK_ALIAS_HOSTS = frozenset({
+    "outlook.office365.com",
+    "imap-mail.outlook.com",
+    "outlook.office.com",
+})
 
 _cached_user_accounts: list[AccountConfig] = []
+_user_accounts_loaded: bool = False
 _user_accounts_consecutive_errors: int = 0
+_user_accounts_last_error: str | None = None
+_POLL_STATUS_SENT: dict[str, tuple[str | None, float]] = {}
 
 
 def _clear_user_accounts_cache() -> None:
     """Helper for testing: reset the in-memory user accounts cache."""
-    global _cached_user_accounts, _user_accounts_consecutive_errors
+    global _cached_user_accounts, _user_accounts_loaded
+    global _user_accounts_consecutive_errors, _user_accounts_last_error
     _cached_user_accounts = []
+    _user_accounts_loaded = False
     _user_accounts_consecutive_errors = 0
+    _user_accounts_last_error = None
+    _POLL_STATUS_SENT.clear()
 
 
-def get_merged_accounts(config, state):
-    global _cached_user_accounts, _user_accounts_consecutive_errors
+def _canonical_collision_host(host: str) -> str:
+    h = str(host).strip().lower()
+    return "outlook.office365.com" if h in _OUTLOOK_ALIAS_HOSTS else h
+
+
+def get_merged_accounts(config, state, *, quota_gate: D1QuotaGate | None = None):
+    global _cached_user_accounts, _user_accounts_loaded
+    global _user_accounts_consecutive_errors, _user_accounts_last_error
 
     def collision_key(a):
-        # 严格按 (host, username) 归一化去重，防止相同邮箱在 config.json 和 user_mail_accounts 中被重复同步两遍打爆 D1
-        return (str(a.host).strip().lower(), str(a.username).strip().lower())
+        # 严格按归一化 (host_family, username) 去重，防止同邮箱同时出现在 config.json 与 D1
+        return (_canonical_collision_host(a.host), str(a.username).strip().lower())
 
     accounts = list(config.accounts)
     seen = {collision_key(a) for a in accounts}
+    seen_ids = {a.id for a in accounts}
     user_account_ids: set[str] = set()
 
     try:
-        user_accounts = fetch_user_accounts(
-            config.worker_base_url,
-            config.admin_token,
-            raise_on_error=True,
-        )
+        if fetch_user_accounts is _STOCK_FETCH_USER_ACCOUNTS:
+            user_accounts = fetch_user_accounts(
+                config.worker_base_url,
+                config.admin_token,
+                raise_on_error=True,
+            )
+        else:
+            try:
+                user_accounts = fetch_user_accounts(
+                    config.worker_base_url,
+                    config.admin_token,
+                    raise_on_error=True,
+                )
+            except TypeError as type_err:
+                if "raise_on_error" not in str(type_err):
+                    raise
+                user_accounts = fetch_user_accounts(config.worker_base_url, config.admin_token)
         _cached_user_accounts = list(user_accounts)
+        _user_accounts_loaded = True
+        _user_accounts_last_error = None
         if _user_accounts_consecutive_errors > 0:
             log.info(
                 "fetch user mail_accounts recovered after %d failure(s); loaded %d account(s)",
@@ -87,14 +125,13 @@ def get_merged_accounts(config, state):
                 len(_cached_user_accounts),
             )
             _user_accounts_consecutive_errors = 0
-    except TypeError:
-        # Compatibility with test mocks that do not accept raise_on_error
-        user_accounts = fetch_user_accounts(config.worker_base_url, config.admin_token)
-        _cached_user_accounts = list(user_accounts)
-        _user_accounts_consecutive_errors = 0
     except Exception as exc:
         _user_accounts_consecutive_errors += 1
-        if _cached_user_accounts:
+        _user_accounts_last_error = str(exc)[:300]
+        retry_at = quota_retry_at(exc)
+        if retry_at is not None and quota_gate is not None:
+            quota_gate.record(retry_at)
+        if _user_accounts_loaded:
             if _user_accounts_consecutive_errors == 1 or _user_accounts_consecutive_errors % 10 == 0:
                 log.warning(
                     "fetch user mail_accounts failed (%s, failures=%d); retaining %d cached user account(s)",
@@ -104,12 +141,11 @@ def get_merged_accounts(config, state):
                 )
             user_accounts = list(_cached_user_accounts)
         else:
-            if _user_accounts_consecutive_errors == 1 or _user_accounts_consecutive_errors % 10 == 0:
-                log.warning(
-                    "fetch user mail_accounts error (%s, failures=%d)",
-                    exc,
-                    _user_accounts_consecutive_errors,
-                )
+            log.error(
+                "fetch user mail_accounts cold-start error (%s, failures=%d)",
+                exc,
+                _user_accounts_consecutive_errors,
+            )
             user_accounts = []
 
     for ua in user_accounts:
@@ -119,18 +155,29 @@ def get_merged_accounts(config, state):
             # initiate a connection to loopback/private/link-local/reserved IPs.
             assert_public_user_account(ua)
         except UnsafeMailTargetError as exc:
-            log.warning("reject unsafe user mail target account=%s host=%r: %s", ua.id, ua.host, exc)
-            report_sync_status(config.worker_base_url, config.admin_token, ua.id, NETWORK_POLICY_ERROR, state=state)
-            continue
+            if getattr(exc, "transient_dns", False):
+                log.warning("transient DNS lookup failure for user mail target account=%s host=%r: %s",
+                            ua.id, ua.host, exc)
+                if not is_idle_worker_active(ua.id):
+                    continue
+            else:
+                log.warning("reject unsafe user mail target account=%s host=%r: %s", ua.id, ua.host, exc)
+                report_sync_status(config.worker_base_url, config.admin_token, ua.id, NETWORK_POLICY_ERROR, state=state)
+                continue
 
         key = collision_key(ua)
-        if key in seen:
-            log.info("skip duplicate user account %s (host=%s already in config)", ua.username, ua.host)
+        if ua.id in seen_ids or key in seen:
+            log.warning("skip duplicate user account id=%s user=%s (host=%s already active)",
+                        ua.id, ua.username, ua.host)
             continue
         accounts.append(ua)
         seen.add(key)
+        seen_ids.add(ua.id)
         user_account_ids.add(ua.id)
     return accounts, user_account_ids
+
+
+_STOCK_GET_MERGED_ACCOUNTS = get_merged_accounts
 
 
 def run_once(config_path: str) -> dict:
@@ -206,13 +253,66 @@ def run_once(config_path: str) -> dict:
 _ACCOUNT_LAST_POLL: dict[str, float] = {}
 
 
+_LAST_HEALTH_REPORTED_AT: float | None = None
+
+
+def _runtime_health_path(config: Config) -> str:
+    explicit = os.environ.get("ONE_MAIL_RUNTIME_HEALTH_PATH", "").strip()
+    if explicit:
+        return explicit
+    state_dir = os.path.dirname(os.path.abspath(getattr(config, "state_path", "sync_state.json")))
+    return os.path.join(state_dir, "runtime-health.json")
+
+
+def _write_runtime_health(config: Config, accounts_count: int) -> None:
+    """Persist non-secret daemon readiness status atomically for deploy verification."""
+    path = _runtime_health_path(config)
+    payload = {
+        "pid": os.getpid(),
+        "started_at": int(_PROCESS_STARTED_AT),
+        "updated_at": int(time.time()),
+        "user_accounts_loaded": _user_accounts_loaded,
+        "user_accounts_count": len(_cached_user_accounts),
+        "user_accounts_consecutive_errors": _user_accounts_consecutive_errors,
+        "user_accounts_last_error": _user_accounts_last_error,
+        "accounts_count": accounts_count,
+        "health_reported_at": int(_LAST_HEALTH_REPORTED_AT) if _LAST_HEALTH_REPORTED_AT else None,
+    }
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.debug("runtime health write skipped (%s): %s", path, exc)
+
+
+def _should_report_poll_status(account_id: str, status_error: str | None, synced: int, now_ts: float) -> bool:
+    if synced > 0:
+        return True
+    prev = _POLL_STATUS_SENT.get(account_id)
+    if prev is None:
+        return True
+    prev_error, prev_ts = prev
+    if status_error != prev_error:
+        return True
+    return (now_ts - prev_ts) >= _D1_STATUS_HEARTBEAT_SECONDS
+
+
 def _poll_pass(config, state, now: float | None = None,
-               quota_gate: D1QuotaGate | None = None) -> None:
+               quota_gate: D1QuotaGate | None = None) -> int:
     """一轮增量拉取：维持 IDLE 线程，并按各账号独立周期同步未被 IDLE 托管的账号。"""
+    global _LAST_HEALTH_REPORTED_AT
     now_ts = now if now is not None else time.monotonic()
     allow_loopback_target(config.attachment_storage_url)
     flush_pending_rt_writebacks(config)
-    accounts, user_account_ids = get_merged_accounts(config, state)
+    if get_merged_accounts is _STOCK_GET_MERGED_ACCOUNTS:
+        accounts, user_account_ids = get_merged_accounts(config, state, quota_gate=quota_gate)
+    else:
+        accounts, user_account_ids = get_merged_accounts(config, state)
 
     # 1. 保证 IMAP 账号的 IDLE 监听线程就绪（秒级实时推送）
     if _ensure_idle_workers_accepts_quota_gate(ensure_idle_workers):
@@ -266,8 +366,9 @@ def _poll_pass(config, state, now: float | None = None,
             warning = sync_warning(r)
             if warning and not is_user:
                 log.warning("poll synced %s partial failure: %s", account.id, warning)
-            if is_user:
+            if is_user and _should_report_poll_status(account.id, warning, r.get("synced", 0), now_ts):
                 report_sync_status(config.worker_base_url, config.admin_token, account.id, warning, state=state)
+                _POLL_STATUS_SENT[account.id] = (warning, now_ts)
             _ACCOUNT_LAST_POLL[account.id] = now_ts
         except Exception as e:
             kind = classify_error(e)
@@ -290,14 +391,17 @@ def _poll_pass(config, state, now: float | None = None,
             if is_user and retry_at is None:
                 report_sync_status(config.worker_base_url, config.admin_token,
                                    account.id, str(e), state=state, error_kind=kind)
+                _POLL_STATUS_SENT[account.id] = (str(e), now_ts)
 
     # 4. 每轮轮询末尾上报账号健康快照 + daemon 心跳（变化驱动 + 15min 心跳节流，
     #    失败仅 warning——状态页挂了不能影响收信）。
     try:
         if report_account_health_with_state(config, state, accounts, user_account_ids):
+            _LAST_HEALTH_REPORTED_AT = time.time()
             log.info("account health snapshot reported (%d accounts)", len(accounts))
     except Exception as health_error:
         log.warning("account health report failed: %s", health_error)
+    return len(accounts)
 
 
 _STOCK_ENSURE_IDLE_WORKERS = ensure_idle_workers
@@ -418,9 +522,10 @@ def run_daemon(config_path: str, poll_interval: int = 60,
                 allow_loopback_target(config.attachment_storage_url)
                 if poll_due:
                     if _poll_pass is _STOCK_POLL_PASS:
-                        _poll_pass(config, state, now=tick_started, quota_gate=quota_gate)
+                        acct_count = _poll_pass(config, state, now=tick_started, quota_gate=quota_gate)
                     else:
-                        _poll_pass(config, state, now=tick_started)
+                        acct_count = _poll_pass(config, state, now=tick_started)
+                    _write_runtime_health(config, acct_count if isinstance(acct_count, int) else len(config.accounts))
                 global_pause = quota_gate.paused_until()
                 if global_pause is not None:
                     pause_at = _quota_pause_at(global_pause, time.monotonic())
@@ -451,7 +556,9 @@ def run_daemon(config_path: str, poll_interval: int = 60,
                 log.error("daemon iteration error: %s", e)
             finally:
                 if poll_due:
-                    next_poll_at = time.monotonic() + poll_interval
+                    cold_retry = (not _user_accounts_loaded and _user_accounts_consecutive_errors > 0)
+                    next_poll_delay = min(poll_interval, 15) if cold_retry else poll_interval
+                    next_poll_at = time.monotonic() + next_poll_delay
 
             if time.sleep is not _STOCK_TIME_SLEEP:
                 time.sleep(mutation_interval)

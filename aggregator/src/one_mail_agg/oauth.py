@@ -7,6 +7,7 @@ from imapclient import IMAPClient
 from .config import AccountConfig
 from .proxy_client import create_imap_client
 from .token_store import make_rotated_callback, redemption_lock, refresh_rt_from_config
+from .transport_retry import DIRECT_PROXIES, run_with_proxy_fallback
 
 # MSA 个人号的 refresh_token 每次兑换都轮换。服务端按固定会话时长掐掉 IMAP
 # 后，若每次重连都重新兑换，会把刷新令牌消耗得远快于访问令牌的真实寿命。
@@ -44,10 +45,15 @@ def _handle_rotated(oauth: dict, data: dict, on_rotated) -> None:
 
 
 def gmail_access_token(oauth: dict, on_rotated=None) -> str:
-    r = requests.post("https://oauth2.googleapis.com/token", data={
+    payload = {
         "client_id": oauth["client_id"], "client_secret": oauth["client_secret"],
         "refresh_token": oauth["refresh_token"], "grant_type": "refresh_token",
-    }, timeout=30)
+    }
+    r = run_with_proxy_fallback(
+        lambda: requests.post("https://oauth2.googleapis.com/token", data=payload, timeout=30),
+        lambda: requests.post("https://oauth2.googleapis.com/token", data=payload, timeout=30,
+                              proxies=DIRECT_PROXIES),
+    )
     r.raise_for_status()
     data = r.json()
     _handle_rotated(oauth, data, on_rotated)
@@ -61,11 +67,17 @@ def outlook_access_token(oauth: dict, on_rotated=None) -> str:
     Kept for backward compatibility with existing deployments that registered a
     Microsoft Entra app with a secret.
     """
-    r = requests.post("https://login.microsoftonline.com/common/oauth2/v2.0/token", data={
+    payload = {
         "client_id": oauth["client_id"], "client_secret": oauth["client_secret"],
         "refresh_token": oauth["refresh_token"], "grant_type": "refresh_token",
         "scope": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
-    }, timeout=30)
+    }
+    r = run_with_proxy_fallback(
+        lambda: requests.post("https://login.microsoftonline.com/common/oauth2/v2.0/token",
+                              data=payload, timeout=30),
+        lambda: requests.post("https://login.microsoftonline.com/common/oauth2/v2.0/token",
+                              data=payload, timeout=30, proxies=DIRECT_PROXIES),
+    )
     r.raise_for_status()
     data = r.json()
     _handle_rotated(oauth, data, on_rotated)
@@ -125,7 +137,10 @@ def _redeem_oauth_access_token(
     }
     if oauth.get("client_secret"):
         payload["client_secret"] = oauth["client_secret"]
-    r = requests.post(token_url, data=payload, timeout=30)
+    r = run_with_proxy_fallback(
+        lambda: requests.post(token_url, data=payload, timeout=30),
+        lambda: requests.post(token_url, data=payload, timeout=30, proxies=DIRECT_PROXIES),
+    )
     r.raise_for_status()
     data = r.json()
     _handle_rotated(oauth, data, on_rotated)

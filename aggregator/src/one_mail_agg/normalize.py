@@ -105,6 +105,41 @@ def _recipient_fields(msg, to_addr: str) -> tuple[list[str], str | None, str | N
     return recipients, delivered_to, alias_addr
 
 
+_COMPACT_HEADER_ALLOWLIST = frozenset({
+    "from",
+    "to",
+    "cc",
+    "reply-to",
+    "date",
+    "subject",
+    "message-id",
+    "in-reply-to",
+    "references",
+    "delivered-to",
+    "x-original-to",
+    "envelope-to",
+    "x-forwarded-to",
+    "return-path",
+    "list-unsubscribe",
+    "content-type",
+    "auto-submitted",
+})
+_HEADER_VALUE_MAX_CHARS = 1024
+
+
+def _compact_headers(msg) -> dict[str, str]:
+    """Retain only essential RFC headers (skipping bulky DKIM/ARC/Received chains)."""
+    out: dict[str, str] = {}
+    for k, v in msg.items():
+        key = str(k)
+        if key.lower() not in _COMPACT_HEADER_ALLOWLIST:
+            continue
+        if key in out:
+            continue
+        out[key] = _header_json_stringify(v)[:_HEADER_VALUE_MAX_CHARS]
+    return out
+
+
 def _references(msg) -> list[str] | None:
     """Return RFC References tokens without inventing thread identity.
 
@@ -258,9 +293,7 @@ def normalize_message(raw_bytes: bytes, account: AccountConfig, folder: str,
         "html_body": html,
         "received_at": internal_date_ms or now_ms or int(time.time() * 1000),
         "internal_date": internal_date_ms,
-        "headers_json": json.dumps(
-            {k: _header_json_stringify(v) for k, v in msg.items()}, ensure_ascii=False
-        ),
+        "headers_json": json.dumps(_compact_headers(msg), ensure_ascii=False),
         "is_read": 0,
         "flags_json": "[]",
         "attachments_json": json.dumps(

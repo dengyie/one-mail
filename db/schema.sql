@@ -45,8 +45,6 @@ CREATE TABLE IF NOT EXISTS address (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_address_name ON address(name);
-
 CREATE INDEX IF NOT EXISTS idx_address_name_nocase
     ON address(name COLLATE NOCASE);
 
@@ -67,8 +65,6 @@ CREATE TABLE IF NOT EXISTS auto_reply_mails (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_auto_reply_mails_address ON auto_reply_mails(address);
-
 CREATE TABLE IF NOT EXISTS address_sender (
     id INTEGER PRIMARY KEY,
     address TEXT UNIQUE,
@@ -76,8 +72,6 @@ CREATE TABLE IF NOT EXISTS address_sender (
     enabled INTEGER DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-
-CREATE INDEX IF NOT EXISTS idx_address_sender_address ON address_sender(address);
 
 CREATE TABLE IF NOT EXISTS sendbox (
     id INTEGER PRIMARY KEY,
@@ -88,8 +82,6 @@ CREATE TABLE IF NOT EXISTS sendbox (
     provider_message_id TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-
-CREATE INDEX IF NOT EXISTS idx_sendbox_address ON sendbox(address);
 
 CREATE INDEX IF NOT EXISTS idx_sendbox_created_at ON sendbox(created_at);
 
@@ -122,8 +114,6 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_users_user_email ON users(user_email);
-
 CREATE TABLE IF NOT EXISTS users_address (
     id INTEGER PRIMARY KEY,
     user_id INTEGER,
@@ -133,8 +123,6 @@ CREATE TABLE IF NOT EXISTS users_address (
 
 CREATE INDEX IF NOT EXISTS idx_users_address_user_id ON users_address(user_id);
 
-CREATE INDEX IF NOT EXISTS idx_users_address_address_id ON users_address(address_id);
-
 CREATE TABLE IF NOT EXISTS user_roles (
     id INTEGER PRIMARY KEY,
     user_id INTEGER UNIQUE NOT NULL,
@@ -142,8 +130,6 @@ CREATE TABLE IF NOT EXISTS user_roles (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-
-CREATE INDEX IF NOT EXISTS idx_user_roles_user_id ON user_roles(user_id);
 
 CREATE TABLE IF NOT EXISTS user_passkeys (
     id INTEGER PRIMARY KEY,
@@ -156,7 +142,6 @@ CREATE TABLE IF NOT EXISTS user_passkeys (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_user_passkeys_user_id ON user_passkeys(user_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_user_passkeys_passkey_id ON user_passkeys(passkey_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_user_passkeys_user_id_passkey_id ON user_passkeys(user_id, passkey_id);
 
@@ -230,8 +215,6 @@ CREATE TABLE IF NOT EXISTS emails (
     alias_addr TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_account ON emails(account_id, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_addr ON emails(to_addr, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
     ON emails(to_addr COLLATE NOCASE, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
@@ -239,9 +222,6 @@ CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
     WHERE alias_addr IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(is_read, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_star_received ON emails(is_starred, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_read_received ON emails(to_addr, is_read, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_star_received ON emails(to_addr, is_starred, received_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_source_key_uq ON emails(source_key) WHERE source_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_provider_message_uq
@@ -251,14 +231,21 @@ CREATE INDEX IF NOT EXISTS idx_emails_order_cursor
     ON emails(COALESCE(internal_date, received_at) DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_account_order_cursor
     ON emails(account_id, COALESCE(internal_date, received_at) DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_order_cursor
-    ON emails(to_addr, COALESCE(internal_date, received_at) DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_account_folder_order_cursor
-    ON emails(account_id, source_folder, COALESCE(internal_date, received_at) DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_source_order_cursor
     ON emails(source, COALESCE(internal_date, received_at) DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_provider_thread
-    ON emails(account_id, provider_thread_id) WHERE provider_thread_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_emails_unpurged_body
+    ON emails(COALESCE(internal_date, received_at))
+    WHERE (is_starred IS NULL OR is_starred = 0)
+      AND (html_body IS NOT NULL OR text_body != '[Body purged for retention]');
+CREATE INDEX IF NOT EXISTS idx_emails_starred_order_cursor
+    ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
+    WHERE is_starred = 1;
+CREATE INDEX IF NOT EXISTS idx_emails_attachments_order_cursor
+    ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
+    WHERE has_attachments = 1;
+CREATE INDEX IF NOT EXISTS idx_emails_alias_meta
+    ON emails(account_id, alias_addr COLLATE NOCASE)
+    WHERE alias_addr IS NOT NULL AND alias_addr != '';
 
 CREATE TABLE IF NOT EXISTS mail_account_folders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -285,6 +272,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_mail_account_folders_canonical_uq
     WHERE provider_folder_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_mail_account_folders_account_type
     ON mail_account_folders(mail_account_id, folder_type, canonical_name);
+CREATE INDEX IF NOT EXISTS idx_mail_account_folders_spam
+    ON mail_account_folders(mail_account_id, canonical_name)
+    WHERE folder_type = 'spam';
 
 CREATE TABLE IF NOT EXISTS mail_mutation_jobs (
     id TEXT PRIMARY KEY,
@@ -320,6 +310,9 @@ CREATE INDEX IF NOT EXISTS idx_mail_mutation_jobs_email_operation
     ON mail_mutation_jobs(email_id, operation, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mail_mutation_jobs_account
     ON mail_mutation_jobs(account_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_mail_mutation_jobs_terminal
+    ON mail_mutation_jobs(COALESCE(completed_at, updated_at))
+    WHERE status IN ('succeeded', 'failed', 'unsupported', 'superseded');
 
 CREATE TABLE IF NOT EXISTS attachment_gc (
     storage_key TEXT PRIMARY KEY,
@@ -484,6 +477,7 @@ CREATE TABLE IF NOT EXISTS backup_runs (
 
 CREATE INDEX IF NOT EXISTS idx_backup_runs_started_at ON backup_runs (started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_backup_runs_status ON backup_runs (status, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_backup_runs_status_finished ON backup_runs (status, finished_at DESC);
 
 -- External-account outbound send queue (mirrors
 -- db/2026-10-05-outbound-mail-jobs.sql; the aggregator claims these rows).
@@ -518,6 +512,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_mail_jobs_request_hash
     ON outbound_mail_jobs(account_id, request_hash);
 CREATE INDEX IF NOT EXISTS idx_outbound_mail_jobs_account
     ON outbound_mail_jobs(account_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_outbound_mail_jobs_terminal
+    ON outbound_mail_jobs(COALESCE(completed_at, updated_at))
+    WHERE status IN ('succeeded', 'failed', 'unsupported', 'superseded');
 
 -- External-account pending attachments (mirrors
 -- db/2026-12-06-outbound-attachments.sql). Rows are created by the upload

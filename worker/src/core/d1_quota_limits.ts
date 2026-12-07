@@ -50,6 +50,43 @@ export const nextHourBoundaryOf = (hourKey: string): number =>
 
 export type QuotaClock = { now(): number };
 
+export type QuotaDelta = {
+    rows_read: number;
+    rows_written: number;
+};
+
+export type D1QuotaSnapshot = {
+    v: 1;
+    shard_id: string;
+    utc_date: string;
+    rows_read: number;
+    rows_written: number;
+    flushed_at: number;
+    flush_count: number;
+};
+
+export type D1QuotaView = {
+    shard_id: string;
+    utc_date: string;
+    rows_read: number;
+    rows_written: number;
+    rows_read_limit: number;
+    rows_written_limit: number;
+    rows_read_pct: number;
+    rows_written_pct: number;
+    hour_key: string;
+    rows_read_hour: number;
+    rows_read_hour_limit: number;
+    rows_read_hour_pct: number;
+    rows_read_hour_reserved: number;
+    pending_unflushed: QuotaDelta;
+    flushed_at: number | null;
+    flush_count: number;
+    aggregation_mode: "durable_object" | "best_effort_kv" | "unavailable";
+    confidence: "partial" | "stale";
+    accounting_issues: string[];
+};
+
 export const isSafeCounter = (value: unknown): value is number =>
     typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 

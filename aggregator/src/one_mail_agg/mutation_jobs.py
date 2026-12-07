@@ -49,21 +49,20 @@ from .token_store import (
     redemption_lock,
     refresh_rt_from_config,
 )
-from .transport_retry import call_with_transport_retry
+from .transport_retry import DIRECT_PROXIES, call_with_transport_retry, run_with_proxy_fallback
 
 log = logging.getLogger("one-mail-agg")
 
 CLAIM_LIMIT = 20
 
 
-def _claim_response(config: Config | WorkerDestination, path: str, lease_token: str, limit: int):
+def _claim_response(config: Config | WorkerDestination, path: str, lease_token: str, limit: int,
+                    *, proxies=None):
     destination = config.destinations[0] if isinstance(config, Config) else config
-    return requests.post(
-        destination.api_url(path),
-        headers=destination.headers(),
-        json={"lease_token": lease_token, "limit": limit},
-        timeout=15,
-    )
+    kwargs = {"headers": destination.headers(), "json": {"lease_token": lease_token, "limit": limit}, "timeout": 15}
+    if proxies is not None:
+        kwargs["proxies"] = proxies
+    return requests.post(destination.api_url(path), **kwargs)
 
 
 # A claim only takes a short lease, so a request whose response was lost cannot
@@ -74,7 +73,9 @@ def _claim_response_with_retry(
     destination: WorkerDestination, path: str, lease_token: str, limit: int,
 ):
     return call_with_transport_retry(
-        lambda: _claim_response(destination, path, lease_token, limit))
+        lambda: _claim_response(destination, path, lease_token, limit),
+        direct_call=lambda: _claim_response(destination, path, lease_token, limit, proxies=DIRECT_PROXIES),
+    )
 
 
 def claim_mutation_jobs(config: Config, *, limit: int = CLAIM_LIMIT) -> tuple[str, list[dict]]:
@@ -122,11 +123,11 @@ def report_mutation_result(
     if projection is not None:
         body["projection"] = projection
     destination = config.destinations[0] if isinstance(config, Config) else config
-    response = requests.post(
-        destination.api_url(f"/mutations/{quote(str(job_id), safe='')}/result"),
-        headers=destination.headers(),
-        json=body,
-        timeout=15,
+    url = destination.api_url(f"/mutations/{quote(str(job_id), safe='')}/result")
+    headers = destination.headers()
+    response = run_with_proxy_fallback(
+        lambda: requests.post(url, headers=headers, json=body, timeout=15),
+        lambda: requests.post(url, headers=headers, json=body, timeout=15, proxies=DIRECT_PROXIES),
     )
     response.raise_for_status()
 

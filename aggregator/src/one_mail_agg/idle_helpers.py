@@ -1,6 +1,7 @@
 """Pure socket-keepalive and provider detection helpers for IMAP IDLE workers."""
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -21,6 +22,26 @@ def _idle_fingerprint(acc: AccountConfig) -> tuple:
 
 def _folder_key(acc: AccountConfig) -> tuple[str, ...]:
     return tuple(str(folder).strip() for folder in (acc.folders or []))
+
+
+def _worker_spec(acc: AccountConfig) -> tuple:
+    oauth_key = (
+        json.dumps(acc.oauth, sort_keys=True, ensure_ascii=False)
+        if isinstance(acc.oauth, dict)
+        else acc.oauth
+    )
+    return (
+        acc.host,
+        acc.port,
+        acc.use_ssl,
+        acc.username,
+        acc.password,
+        oauth_key,
+        _folder_key(acc),
+        getattr(acc, "proxy_policy", "auto"),
+        acc.protocol,
+        acc.source,
+    )
 
 
 def _reconnect_backoff(consecutive_errors: int) -> int:

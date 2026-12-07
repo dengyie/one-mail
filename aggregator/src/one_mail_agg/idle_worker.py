@@ -16,6 +16,7 @@ from .idle_helpers import (
     _is_netease_rate_limit,
     _is_qq_mail,
     _reconnect_backoff,
+    _worker_spec,
 )
 from .state import SyncState
 from .sync import sync_imap, sync_warning, default_client_factory
@@ -23,12 +24,18 @@ from .oauth import oauth_client_factory, normalize_provider
 from .remote_accounts import report_sync_status
 from .uploader import quota_retry_at
 from .health_report import classify_error
-from .proxy_client import OVERSEAS_IMAP_HOSTS, get_socks5_proxy, is_overseas_imap_host, probe_socks5_proxy
+from .proxy_client import (
+    OVERSEAS_IMAP_HOSTS,
+    get_socks5_proxy,
+    is_overseas_imap_host,
+    probe_http_proxy,
+    probe_socks5_proxy,
+)
 
 log = logging.getLogger("one-mail-agg")
 
 _IDLE_FAILURE_THRESHOLD = 5
-_IDLE_RETRY_COOLDOWN_SECONDS = 60
+_IDLE_RETRY_COOLDOWN_SECONDS = 180
 _MAX_IDLE_SESSION_SECONDS = 900  # 15 分钟平滑置换连接，防上游推信静默脱钩
 _MAX_IDLE_SESSION_CYCLES = 15    # 默认 15 次唤醒周期置换（随 idle_refresh_seconds 自适应）
 # 网易 IMAP 在空闲约 240s 后单方面关闭 TCP。实测（2026-11-04 探针）：30s 间隔可持续保活 400s+，
@@ -45,7 +52,16 @@ _idle_retry_after: dict[str, tuple[tuple, float]] = {}
 # 每个账号当前 IDLE worker 正在同步的目录集。folders 变更（如新增垃圾邮件箱）后必须重建
 # worker——线程在 __init__ 冻结了 account 快照，do_sync 只会同步启动时的那些目录。
 _active_idle_folders: dict[str, tuple[str, ...]] = {}
+_active_idle_specs: dict[str, tuple] = {}
 _lock = threading.Lock()
+
+
+def _stop_active_worker_locked(account_id: str) -> None:
+    worker = _active_idle_workers.pop(account_id, None)
+    _active_idle_folders.pop(account_id, None)
+    _active_idle_specs.pop(account_id, None)
+    if worker is not None:
+        worker.stop()
 
 
 def is_idle_worker_active(account_id: str) -> bool:
@@ -139,6 +155,7 @@ class ImapIdleWorker(threading.Thread):
 
         self._last_reported_error: str | None = None
         self._last_reported_at: float = time.monotonic()
+        self.last_progress_at: float = time.monotonic()
         self._stop_event = threading.Event()
         self._sync_lock = threading.Lock()
 
@@ -213,6 +230,7 @@ class ImapIdleWorker(threading.Thread):
             try:
                 client = self.client_factory(self.account)
                 _enable_socket_keepalive(client)
+                self.last_progress_at = time.monotonic()
                 has_idle = client.has_capability("IDLE")
                 if not has_idle:
                     if not self.enable_noop_fallback:
@@ -229,12 +247,18 @@ class ImapIdleWorker(threading.Thread):
                 log.info("Account %s connected for %s", self.account.id, mode_str)
                 try:
                     r = self.do_sync(client, initial=True)
+                    self.last_progress_at = time.monotonic()
                     log.info("Account %s initial %s sync complete: synced=%d dropped=%d",
                              self.account.id, "IDLE" if has_idle else "NOOP",
                              r.get("synced", 0), r.get("dropped", 0))
                 except Exception as sync_err:
                     if quota_retry_at(sync_err) is not None:
                         raise
+                    self.state.record_error(
+                        self.account.id,
+                        error=str(sync_err),
+                        error_kind=classify_error(sync_err),
+                    )
                     self._report_status(sync_err)
                     log.warning("Account %s initial sync warning: %s",
                                 self.account.id, sync_err)
@@ -270,6 +294,7 @@ class ImapIdleWorker(threading.Thread):
                         client.select_folder(primary_folder, readonly=True)
                         client.idle()
                         responses = client.idle_check(timeout=self.idle_refresh_seconds)
+                        self.last_progress_at = time.monotonic()
                         client.idle_done()
 
                         if self.is_stopped():
@@ -296,6 +321,7 @@ class ImapIdleWorker(threading.Thread):
                             )
                             target_folders = self.account.folders if need_secondary else [primary_folder]
                             res = self.do_sync(client, folders=target_folders)
+                            self.last_progress_at = time.monotonic()
 
                             if need_secondary:
                                 last_secondary_sync_at = time.monotonic()
@@ -313,12 +339,14 @@ class ImapIdleWorker(threading.Thread):
                         client.select_folder(primary_folder, readonly=True)
                         try:
                             client.noop()
+                            self.last_progress_at = time.monotonic()
                         except Exception as noop_err:
                             log.warning("Account %s NOOP failed: %s", self.account.id, noop_err)
                             raise
 
                         try:
                             res = self.do_sync(client)
+                            self.last_progress_at = time.monotonic()
                             if res.get("synced", 0) > 0:
                                 log.info("Account %s NOOP poll sync done: synced=%d dropped=%d",
                                          self.account.id, res.get("synced", 0), res.get("dropped", 0))
@@ -366,6 +394,11 @@ class ImapIdleWorker(threading.Thread):
                         "Account %s SOCKS5 tunnel %s:%d is down (probe refused); "
                         "overseas IMAP cannot recover until the tunnel is restored",
                         self.account.id, *get_socks5_proxy(),
+                    )
+                elif kind == "proxy" and probe_http_proxy() is False:
+                    log.warning(
+                        "Account %s local HTTP(S) proxy is unreachable; check mihomo/proxy service",
+                        self.account.id,
                     )
 
                 retry_at = quota_retry_at(e)
@@ -447,23 +480,31 @@ def stop_all_idle_workers(timeout: float = 5.0) -> None:
     with _lock:
         _active_idle_workers.clear()
         _active_idle_folders.clear()
+        _active_idle_specs.clear()
 
 
 def ensure_idle_workers(config: Config, state: SyncState, accounts: list[AccountConfig],
                         quota_gate: D1QuotaGate | None = None) -> None:
     to_join: list[tuple[str, ImapIdleWorker]] = []
+    now = time.monotonic()
     with _lock:
         current_ids = {a.id for a in accounts}
 
+        for aid in list(_active_idle_specs):
+            if aid not in _active_idle_workers:
+                _active_idle_specs.pop(aid, None)
+
         for aid, worker in list(_active_idle_workers.items()):
-            if aid not in current_ids or worker.is_stopped() or not worker.is_alive():
+            last_prog = getattr(worker, "last_progress_at", None)
+            idle_sec = float(getattr(worker, "idle_refresh_seconds", 30))
+            stalled = last_prog is not None and (now - last_prog) > max(300.0, 3.0 * idle_sec)
+            if aid not in current_ids or worker.is_stopped() or not worker.is_alive() or stalled:
                 reason = ("removed from config" if aid not in current_ids
+                          else "stalled without progress" if stalled
                           else "already stopped" if worker.is_stopped()
                           else "thread not alive")
                 log.info("stopping stale IDLE worker for account %s: %s", aid, reason)
-                worker.stop()
-                _active_idle_workers.pop(aid, None)
-                _active_idle_folders.pop(aid, None)
+                _stop_active_worker_locked(aid)
 
         for registry in (_idle_unsupported, _idle_retry_after):
             for aid in list(registry):
@@ -472,8 +513,12 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
 
         for acc in accounts:
             folders = _folder_key(acc)
+            spec = _worker_spec(acc)
             previous_folders = _active_idle_folders.get(acc.id)
-            if previous_folders is not None and previous_folders != folders:
+            previous_spec = _active_idle_specs.get(acc.id)
+            if (previous_folders is not None and previous_folders != folders) or (
+                previous_spec is not None and previous_spec != spec
+            ):
                 stale = _active_idle_workers.get(acc.id)
                 if stale is not None:
                     stale.stop()
@@ -493,6 +538,7 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
             if aid not in still_alive and _active_idle_workers.get(aid) is stale:
                 _active_idle_workers.pop(aid, None)
                 _active_idle_folders.pop(aid, None)
+                _active_idle_specs.pop(aid, None)
 
         for acc in accounts:
             if acc.id in still_alive:
@@ -503,10 +549,10 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
                     _, skip_until_ts = state.get_fail_state(acc.id)
                     log.info("pausing IDLE worker for account %s: circuit-breaker open until ts=%.0f",
                              acc.id, skip_until_ts)
-                    active.stop()
-                _active_idle_folders.pop(acc.id, None)
+                _stop_active_worker_locked(acc.id)
                 continue
             if acc.source in ("graph_outlook", "agently") or acc.protocol == "pop3":
+                _stop_active_worker_locked(acc.id)
                 continue
             # 自愈修复：若为 Gmail / QQ / Outlook / 海外邮箱且历史曾被误 pinned 到 POP3，立即解除 pin 恢复实时推送
             if (acc.source in ("imap_gmail", "imap_qq", "imap_outlook")
@@ -514,6 +560,7 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
                     or acc.protocol == "imap") and state.is_fallback_pinned(acc.id):
                 state.set_fallback_pinned(acc.id, False)
             if state.is_fallback_pinned(acc.id):
+                _stop_active_worker_locked(acc.id)
                 continue
 
             fingerprint = _idle_fingerprint(acc)
@@ -534,6 +581,7 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
                     _idle_retry_after.pop(acc.id, None)
 
             folders = _folder_key(acc)
+            spec = _worker_spec(acc)
             worker = _active_idle_workers.get(acc.id)
             if worker is None or not worker.is_alive():
                 worker = ImapIdleWorker(config, acc, state,
@@ -543,3 +591,4 @@ def ensure_idle_workers(config: Config, state: SyncState, accounts: list[Account
                 worker.start()
                 _active_idle_workers[acc.id] = worker
             _active_idle_folders[acc.id] = folders
+            _active_idle_specs[acc.id] = spec

@@ -20,7 +20,7 @@ import requests
 
 from .config import AccountConfig, Config
 from .state import SyncState
-from .transport_retry import call_with_transport_retry
+from .transport_retry import DIRECT_PROXIES, call_with_transport_retry
 
 log = logging.getLogger("one-mail-agg")
 
@@ -61,7 +61,9 @@ def classify_error(error: Exception | str | None) -> str:
             return "auth"
         if "agently refresh_token rejected" in text or "agently api returned 401" in text:
             return "auth"
-        if "connection refused" in text or "socks5" in text or "tunnel" in text:
+        if ("proxyerror" in text or "cannot connect to proxy" in text
+                or "unable to connect to proxy" in text
+                or "connection refused" in text or "socks5" in text or "tunnel" in text):
             return "proxy"
         if "timeout" in text or "connection" in text or "broken pipe" in text:
             return "conn"
@@ -69,11 +71,18 @@ def classify_error(error: Exception | str | None) -> str:
     if isinstance(error, Exception):
         if is_rate_limit_error(error):
             return "ratelimit"
+        if isinstance(error, requests.exceptions.ProxyError):
+            return "proxy"
         name = type(error).__name__.lower()
         text = str(error).lower()
         if "authenticationfailed" in text or "login fail" in text:
             return "auth"
-        if isinstance(error, ConnectionRefusedError) or "connection refused" in text:
+        if (isinstance(error, ConnectionRefusedError)
+                or "proxyerror" in name
+                or "proxyerror" in text
+                or "cannot connect to proxy" in text
+                or "unable to connect to proxy" in text
+                or "connection refused" in text):
             return "proxy"
         if isinstance(error, PermissionError) or "network policy" in text:
             return "policy"
@@ -83,6 +92,18 @@ def classify_error(error: Exception | str | None) -> str:
             return "persist"
         if "timeout" in text or "timed out" in text or "connection" in text or "broken pipe" in text:
             return "conn"
+        cause = getattr(error, "__cause__", None)
+        if isinstance(cause, Exception) and cause is not error:
+            nested = classify_error(cause)
+            if nested != "unknown":
+                return nested
+        failures = getattr(error, "failures", None)
+        if failures:
+            for _ctx, sub in failures:
+                if isinstance(sub, Exception):
+                    nested = classify_error(sub)
+                    if nested != "unknown":
+                        return nested
     return "unknown"
 
 
@@ -95,7 +116,12 @@ def build_account_health_snapshot(config: Config, state: SyncState,
     idle_worker 注册表（IDLE 存活/冷却）、main._ACCOUNT_LAST_POLL（轮询计划）。
     """
     from .idle_worker import is_idle_worker_active
-    from .main import _ACCOUNT_LAST_POLL, get_account_poll_interval
+    from .main import (
+        _ACCOUNT_LAST_POLL,
+        _user_accounts_consecutive_errors,
+        _user_accounts_loaded,
+        get_account_poll_interval,
+    )
     from .proxy_client import get_socks5_proxy
 
     now = time.time()
@@ -127,6 +153,9 @@ def build_account_health_snapshot(config: Config, state: SyncState,
             "accounts_count": len(items),
             "socks5_egress": f"{proxy_host}:{proxy_port}",
             "aggregator_version": AGGREGATOR_VERSION,
+            "user_accounts_fetch_ok": bool(_user_accounts_loaded and _user_accounts_consecutive_errors == 0),
+            "user_accounts_fetch_errors": _user_accounts_consecutive_errors,
+            "user_accounts_count": len(user_account_ids),
         },
         "accounts": items,
     }
@@ -136,10 +165,11 @@ def _snapshot_fingerprint(payload: dict) -> tuple:
     """提取决定「是否需要上报」的稳定指纹（不含时间戳类易变字段）。"""
     daemon = payload["daemon"]
     daemon_fp = (daemon["accounts_count"], daemon["socks5_egress"],
-                 daemon["aggregator_version"])
+                 daemon["aggregator_version"],
+                 daemon.get("user_accounts_fetch_ok"))
     accounts_fp = tuple(
         (a["account_id"], a["last_error"], a["error_kind"], a["fail_count"],
-         a["skip_until"], a["idle_alive"])
+         bool(a["skip_until"]), a["idle_alive"])
         for a in payload["accounts"]
     )
     return daemon_fp, accounts_fp
@@ -163,7 +193,10 @@ def report_account_health(config: Config, payload: dict, *,
     headers = {"x-admin-auth": config.admin_token}
     try:
         r = call_with_transport_retry(
-            lambda: requests.post(url, json=payload, headers=headers, timeout=10))
+            lambda: requests.post(url, json=payload, headers=headers, timeout=10),
+            direct_call=lambda: requests.post(url, json=payload, headers=headers, timeout=10,
+                                              proxies=DIRECT_PROXIES),
+        )
         if r.status_code != 200:
             log.warning("report account health failed: HTTP %s %s",
                         r.status_code, r.text[:200])

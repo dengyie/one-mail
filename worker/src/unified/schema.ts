@@ -37,8 +37,6 @@ export const PROVIDER_IDENTITY_INDEX_STATEMENTS = [
         ON emails(COALESCE(internal_date, received_at) DESC, id DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_emails_account_order_cursor
         ON emails(account_id, COALESCE(internal_date, received_at) DESC, id DESC)`,
-    `CREATE INDEX IF NOT EXISTS idx_emails_to_order_cursor
-        ON emails(to_addr, COALESCE(internal_date, received_at) DESC, id DESC)`,
     // to_addr 是地址语义，读路径用 COLLATE NOCASE 比较。没有这个索引，
     // 大小写不敏感的查询会退化成 emails 全表扫描，而 D1 按 rows_read 计费。
     `CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
@@ -48,15 +46,23 @@ export const PROVIDER_IDENTITY_INDEX_STATEMENTS = [
     `CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
         ON emails(alias_addr COLLATE NOCASE, received_at DESC)
         WHERE alias_addr IS NOT NULL`,
-    `CREATE INDEX IF NOT EXISTS idx_emails_account_folder_order_cursor
-        ON emails(account_id, source_folder, COALESCE(internal_date, received_at) DESC, id DESC)`,
     // 与上面的 order_cursor 家族同形：source 单列索引无法提供 ORDER BY 有序性，
     // 任何 source 过滤的列表查询都会退化成全表扫描 + 排序。
     `CREATE INDEX IF NOT EXISTS idx_emails_source_order_cursor
         ON emails(source, COALESCE(internal_date, received_at) DESC, id DESC)`,
-    `CREATE INDEX IF NOT EXISTS idx_emails_provider_thread
-        ON emails(account_id, provider_thread_id)
-        WHERE provider_thread_id IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_emails_unpurged_body
+        ON emails(COALESCE(internal_date, received_at))
+        WHERE (is_starred IS NULL OR is_starred = 0)
+          AND (html_body IS NOT NULL OR text_body != '[Body purged for retention]')`,
+    `CREATE INDEX IF NOT EXISTS idx_emails_starred_order_cursor
+        ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
+        WHERE is_starred = 1`,
+    `CREATE INDEX IF NOT EXISTS idx_emails_attachments_order_cursor
+        ON emails(COALESCE(internal_date, received_at) DESC, id DESC)
+        WHERE has_attachments = 1`,
+    `CREATE INDEX IF NOT EXISTS idx_emails_alias_meta
+        ON emails(account_id, alias_addr COLLATE NOCASE)
+        WHERE alias_addr IS NOT NULL AND alias_addr != ''`,
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_mail_account_folders_provider_id_uq
         ON mail_account_folders(mail_account_id, provider, provider_folder_id)
         WHERE provider_folder_id IS NOT NULL`,
@@ -65,6 +71,9 @@ export const PROVIDER_IDENTITY_INDEX_STATEMENTS = [
         WHERE provider_folder_id IS NULL`,
     `CREATE INDEX IF NOT EXISTS idx_mail_account_folders_account_type
         ON mail_account_folders(mail_account_id, folder_type, canonical_name)`,
+    `CREATE INDEX IF NOT EXISTS idx_mail_account_folders_spam
+        ON mail_account_folders(mail_account_id, canonical_name)
+        WHERE folder_type = 'spam'`,
 ];
 
 const runStatement = async (db: D1Database, sql: string): Promise<void> => {
@@ -82,26 +91,28 @@ export async function ensureProviderIdentitySchema(db: D1Database): Promise<stri
     const columns = await ensureTableColumns(db, 'emails', PROVIDER_IDENTITY_COLUMNS);
     const changes = columns.map(name => `emails.${name}`);
 
-    // D1 exec() is a script API and treats newlines as statement separators.
-    // Keep multiline SQL prepared; batch independent repairs in one D1 request.
-    const backfills = [
-        `UPDATE emails
-            SET source_key = imap_uid
-          WHERE source_key IS NULL AND imap_uid IS NOT NULL`,
-        `UPDATE emails
-            SET provider = CASE
-                WHEN source = 'cf_routing' THEN 'native'
-                WHEN imap_uid LIKE 'graph:%' THEN 'graph'
-                WHEN imap_uid LIKE 'pop3:%' THEN 'pop3'
-                WHEN imap_uid IS NOT NULL THEN 'imap'
-                ELSE provider
-            END
-          WHERE provider IS NULL AND (source = 'cf_routing' OR imap_uid IS NOT NULL)`,
-        `UPDATE emails
-            SET source_folder = 'INBOX', sync_version = COALESCE(sync_version, 1)
-          WHERE source = 'cf_routing' AND source_folder IS NULL`,
-    ];
-    await db.batch(backfills.map(sql => db.prepare(sql)));
+    // Only run full-table backfills when upgrading an older table that just
+    // received new provider identity columns (avoids 90k+ rows_read on every migrate).
+    if (columns.length > 0) {
+        const backfills = [
+            `UPDATE emails
+                SET source_key = imap_uid
+              WHERE source_key IS NULL AND imap_uid IS NOT NULL`,
+            `UPDATE emails
+                SET provider = CASE
+                    WHEN source = 'cf_routing' THEN 'native'
+                    WHEN imap_uid LIKE 'graph:%' THEN 'graph'
+                    WHEN imap_uid LIKE 'pop3:%' THEN 'pop3'
+                    WHEN imap_uid IS NOT NULL THEN 'imap'
+                    ELSE provider
+                END
+              WHERE provider IS NULL AND (source = 'cf_routing' OR imap_uid IS NOT NULL)`,
+            `UPDATE emails
+                SET source_folder = 'INBOX', sync_version = COALESCE(sync_version, 1)
+              WHERE source = 'cf_routing' AND source_folder IS NULL`,
+        ];
+        await db.batch(backfills.map(sql => db.prepare(sql)));
+    }
 
     const existingTables = await db.prepare(
         `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('mail_account_folders', 'attachment_gc')`,

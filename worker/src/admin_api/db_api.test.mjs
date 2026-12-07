@@ -229,8 +229,8 @@ for (const complete of [false, true]) {
 }
 
 const legacyUsageIndexes = [
-    'idx_emails_read_received', 'idx_emails_star_received',
-    'idx_emails_to_read_received', 'idx_emails_to_star_received',
+    'idx_emails_read_received', 'idx_emails_starred_order_cursor',
+    'idx_emails_unpurged_body', 'idx_emails_to_addr_nocase',
 ];
 
 for (const method of ['initialize', 'migrate']) {

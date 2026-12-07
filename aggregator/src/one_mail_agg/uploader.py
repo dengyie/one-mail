@@ -8,6 +8,7 @@ import re
 
 from .config import Config, WorkerDestination
 from .d1_quota import DatabaseQuotaExceeded, database_quota_error
+from .transport_retry import DIRECT_PROXIES, run_with_proxy_fallback
 
 log = logging.getLogger("one-mail-agg")
 
@@ -69,8 +70,13 @@ def _upload(config: Config, rows: list[dict], *, kind: str, max_retries: int,
                 attempts_used = attempt + 1
                 error = None
                 try:
-                    response = requests.post(destination.api_url("/ingest"),
-                                             json={kind: chunk}, headers=headers, timeout=timeout)
+                    response = run_with_proxy_fallback(
+                        lambda: requests.post(destination.api_url("/ingest"),
+                                              json={kind: chunk}, headers=headers, timeout=timeout),
+                        lambda: requests.post(destination.api_url("/ingest"),
+                                              json={kind: chunk}, headers=headers, timeout=timeout,
+                                              proxies=DIRECT_PROXIES),
+                    )
                     if response.status_code == 200:
                         payload = response.json()
                         # Parse all counters before updating totals, so a malformed
@@ -163,8 +169,13 @@ def _upload_attachment_payloads(destination: WorkerDestination, rows: list[dict]
             last_error = None
             for attempt in range(max_retries):
                 try:
-                    response = requests.put(destination.api_url(path), data=bytes(content),
-                                            headers=upload_headers, timeout=timeout)
+                    response = run_with_proxy_fallback(
+                        lambda: requests.put(destination.api_url(path), data=bytes(content),
+                                             headers=upload_headers, timeout=timeout),
+                        lambda: requests.put(destination.api_url(path), data=bytes(content),
+                                             headers=upload_headers, timeout=timeout,
+                                             proxies=DIRECT_PROXIES),
+                    )
                     if response.status_code == 200:
                         break
                     quota = database_quota_error(response, time.time())

@@ -20,7 +20,7 @@ TMP_FILES=(
     ../.d1-raw-mail-schema.json ../.d1-raw-mail-unified-id.sql
     ../.d1-sendbox-schema.json ../.d1-sendbox-source.sql
     ../.d1-user-mail-accounts-schema.json ../.d1-outbound-columns.sql
-    ../.d1-address-schema.json
+    ../.d1-address-schema.json ../.d1-triggers.json ../.d1-hygiene.json ../.d1-eff-indexes.json
 )
 trap 'rm -f "${TMP_FILES[@]}"' EXIT
 
@@ -82,13 +82,29 @@ if [ "$legacy_gc_column" = "true" ]; then
 fi
 pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-10-05-retention-attachment-gc.sql
 cp ../.d1-emails-schema.json ../.d1-email-schema.json
-python3 ../db/render_email_attachment_gc_migration.py \
-    --schema-json ../.d1-email-schema.json \
-    --migration ../db/2026-10-16-email-attachment-gc.sql \
-    --output ../.d1-email-attachment-gc.sql
-if [ -s ../.d1-email-attachment-gc.sql ]; then
-    pnpm exec wrangler d1 execute DB --remote --yes --file ../.d1-email-attachment-gc.sql
-    echo "Remote D1 email attachment deletion trigger is current"
+pnpm exec wrangler d1 execute DB --remote --command "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('trg_emails_attachment_gc_after_delete', 'trg_emails_attachment_gc_after_delete_vps')" --json > ../.d1-triggers.json
+need_gc_trigger=$(python3 - ../.d1-triggers.json <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "../db")
+from wrangler_json import load_first_json_document
+payload = load_first_json_document(Path(sys.argv[1]).read_text(encoding="utf-8"))
+rows = (payload[0].get("results") if payload and isinstance(payload, list) else []) or []
+names = {r.get("name") for r in rows if isinstance(r, dict)}
+print("true" if ("trg_emails_attachment_gc_after_delete" in names or "trg_emails_attachment_gc_after_delete_vps" not in names) else "false")
+PY
+)
+if [ "$need_gc_trigger" = "true" ]; then
+    python3 ../db/render_email_attachment_gc_migration.py \
+        --schema-json ../.d1-email-schema.json \
+        --migration ../db/2026-10-16-email-attachment-gc.sql \
+        --output ../.d1-email-attachment-gc.sql
+    if [ -s ../.d1-email-attachment-gc.sql ]; then
+        pnpm exec wrangler d1 execute DB --remote --yes --file ../.d1-email-attachment-gc.sql
+        echo "Remote D1 email attachment deletion trigger is current"
+    fi
+else
+    echo "Remote D1 email attachment deletion trigger already current; skipping"
 fi
 
 # 4. Table-guarded indexes on emails & address (safe on fresh DB)
@@ -149,7 +165,71 @@ pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-11-07-backup-r
 pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-11-24-aggregator-account-health.sql
 pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-12-06-mail-account-lifecycle.sql
 
-# 9. Email alias exposure & index hygiene
+# 9. Email alias exposure & idempotent index hygiene
 bash ../db/apply_email_alias_exposure_migration.sh
-pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-12-07-index-hygiene.sql
+pnpm exec wrangler d1 execute DB --remote --command "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name IN ('idx_gmail_reroute_idempotency_pending', 'idx_emails_account_sortkey', 'idx_emails_source', 'idx_emails_order_received', 'idx_emails_to_order_received', 'idx_outbound_pending', 'idx_outbound_request_hash')" --json > ../.d1-hygiene.json
+need_hygiene=$(python3 - ../.d1-hygiene.json <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "../db")
+from wrangler_json import load_first_json_document
+payload = load_first_json_document(Path(sys.argv[1]).read_text(encoding="utf-8"))
+rows = (payload[0].get("results") if payload and isinstance(payload, list) else []) or []
+by_name = {r.get("name"): (r.get("sql") or "") for r in rows if isinstance(r, dict)}
+legacy = {
+    "idx_emails_account_sortkey", "idx_emails_source", "idx_emails_order_received",
+    "idx_emails_to_order_received", "idx_outbound_pending", "idx_outbound_request_hash",
+}
+pending_sql = by_name.get("idx_gmail_reroute_idempotency_pending", "")
+needs = (
+    any(name in by_name for name in legacy)
+    or "idx_gmail_reroute_idempotency_pending" not in by_name
+    or "IS NULL" in pending_sql.upper()
+)
+print("true" if needs else "false")
+PY
+)
+if [ "$need_hygiene" = "true" ]; then
+    pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-12-07-index-hygiene.sql
+else
+    echo "Remote D1 2026-12-07 index hygiene already current; skipping"
+fi
+
+# 10. Systemic D1 efficiency indexes (guarded on initialized primary tables)
+if [ "$(has_columns ../.d1-emails-schema.json)" = "true" ] && [ "$(has_columns ../.d1-address-schema.json)" = "true" ]; then
+    pnpm exec wrangler d1 execute DB --remote --command "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_emails_account', 'idx_emails_to_addr', 'idx_emails_to_order_cursor', 'idx_emails_to_read_received', 'idx_emails_to_star_received', 'idx_emails_star_received', 'idx_emails_account_folder_order_cursor', 'idx_emails_provider_thread', 'idx_address_name', 'idx_auto_reply_mails_address', 'idx_address_sender_address', 'idx_users_user_email', 'idx_users_address_address_id', 'idx_user_roles_user_id', 'idx_sendbox_address', 'idx_user_passkeys_user_id', 'idx_mail_account_folders_spam', 'idx_emails_unpurged_body', 'idx_emails_starred_order_cursor', 'idx_emails_attachments_order_cursor', 'idx_emails_alias_meta', 'idx_backup_runs_status_finished', 'idx_mail_mutation_jobs_terminal', 'idx_outbound_mail_jobs_terminal')" --json > ../.d1-eff-indexes.json
+    need_eff=$(python3 - ../.d1-eff-indexes.json <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "../db")
+from wrangler_json import load_first_json_document
+payload = load_first_json_document(Path(sys.argv[1]).read_text(encoding="utf-8"))
+rows = (payload[0].get("results") if payload and isinstance(payload, list) else []) or []
+present = {r.get("name") for r in rows if isinstance(r, dict)}
+drop_set = {
+    "idx_emails_account", "idx_emails_to_addr", "idx_emails_to_order_cursor",
+    "idx_emails_to_read_received", "idx_emails_to_star_received", "idx_emails_star_received",
+    "idx_emails_account_folder_order_cursor", "idx_emails_provider_thread",
+    "idx_address_name", "idx_auto_reply_mails_address", "idx_address_sender_address",
+    "idx_users_user_email", "idx_users_address_address_id", "idx_user_roles_user_id",
+    "idx_sendbox_address", "idx_user_passkeys_user_id",
+}
+want_set = {
+    "idx_mail_account_folders_spam", "idx_emails_unpurged_body",
+    "idx_emails_starred_order_cursor", "idx_emails_attachments_order_cursor",
+    "idx_emails_alias_meta", "idx_backup_runs_status_finished",
+    "idx_mail_mutation_jobs_terminal", "idx_outbound_mail_jobs_terminal",
+}
+print("true" if (bool(present & drop_set) or not want_set.issubset(present)) else "false")
+PY
+)
+    if [ "$need_eff" = "true" ]; then
+        pnpm exec wrangler d1 execute DB --remote --yes --file ../db/2026-12-08-d1-efficiency-indexes.sql
+        echo "Remote D1 efficiency indexes updated"
+    else
+        echo "Remote D1 efficiency indexes already current; skipping"
+    fi
+else
+    echo "Remote D1 tables not initialized yet; skipping efficiency indexes migration"
+fi
 echo "All remote D1 migrations applied cleanly"

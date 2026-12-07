@@ -179,7 +179,15 @@ export class D1QuotaCoordinatorDurableObject implements DurableObject {
             if (utcDate > today) return Response.json({ ok: false, error: "future quota date" }, { status: 400 });
             if (utcDate < floor) return Response.json({ ok: false, error_code: "QUOTA_DELTA_EXPIRED" }, { status: 410 });
             const stored = await this.state.storage.get<CoordinatorState>(stateKey(utcDate));
-            return Response.json({ ok: true, available: Boolean(stored), confidence: "partial", snapshot: publicSnapshot(checkedState(stored, shardId, utcDate)) });
+            const currentHour = utcHourKeyOf(now);
+            const hourUsed = (await this.state.storage.get<number>(`${HOUR_PREFIX}${currentHour}`)) ?? 0;
+            return Response.json({
+                ok: true,
+                available: Boolean(stored),
+                confidence: "partial",
+                snapshot: publicSnapshot(checkedState(stored, shardId, utcDate)),
+                hour: { hour_key: currentHour, used: hourUsed },
+            });
         }
         if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
 

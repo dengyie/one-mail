@@ -6,6 +6,26 @@ import { safeFolders, withSpamFolders } from "../user_api/mail_folders";
 import type { MailAccountRow } from "../user_api/mail_account_view";
 import { boundedError } from "../user_api/mail_account_validation";
 
+const EXPORT_ERROR_DEBOUNCE_MS = 15 * 60 * 1000;
+
+async function recordExportError(
+    c: Context<HonoCustomType>,
+    accountId: string,
+    message: string,
+): Promise<void> {
+    const now = Date.now();
+    try {
+        await c.env.DB.prepare(
+            `UPDATE user_mail_accounts
+                SET last_error = ?, last_sync_at = ?
+              WHERE id = ?
+                AND (last_error IS NOT ? OR last_sync_at IS NULL OR last_sync_at < ?)`,
+        ).bind(message, now, accountId, message, now - EXPORT_ERROR_DEBOUNCE_MS).run();
+    } catch (recordError) {
+        console.error(`failed to record export error for account ${accountId}`, recordError);
+    }
+}
+
 export const exportForAggregator = async (c: Context<HonoCustomType>) => {
     const { results } = await c.env.DB.prepare(
         `SELECT id, user_id, source, host, port, username, cred_enc, protocol,
@@ -36,13 +56,7 @@ export const exportForAggregator = async (c: Context<HonoCustomType>) => {
         } catch (e) {
             const message = boundedError(e, "cred decrypt failed");
             console.error(`decrypt cred failed for account ${r.id}`, e);
-            try {
-                await c.env.DB.prepare(
-                    `UPDATE user_mail_accounts SET last_error = ?, last_sync_at = ? WHERE id = ?`,
-                ).bind(message, Date.now(), r.id).run();
-            } catch (recordError) {
-                console.error(`failed to record export error for account ${r.id}`, recordError);
-            }
+            await recordExportError(c, r.id, message);
             continue;
         }
         if (r.oauth_enc) {
@@ -51,13 +65,7 @@ export const exportForAggregator = async (c: Context<HonoCustomType>) => {
             } catch (e) {
                 const message = boundedError(e, "oauth decrypt failed");
                 console.error(`decrypt oauth failed for account ${r.id}`, e);
-                try {
-                    await c.env.DB.prepare(
-                        `UPDATE user_mail_accounts SET last_error = ?, last_sync_at = ? WHERE id = ?`,
-                    ).bind(message, Date.now(), r.id).run();
-                } catch (recordError) {
-                    console.error(`failed to record export error for account ${r.id}`, recordError);
-                }
+                await recordExportError(c, r.id, message);
                 continue;
             }
         }
@@ -86,13 +94,7 @@ export const exportForAggregator = async (c: Context<HonoCustomType>) => {
         } catch (e) {
             const message = boundedError(e, "oauth parse failed");
             console.error(`parse oauth failed for account ${r.id}`, e);
-            try {
-                await c.env.DB.prepare(
-                    `UPDATE user_mail_accounts SET last_error = ?, last_sync_at = ? WHERE id = ?`,
-                ).bind(message, Date.now(), r.id).run();
-            } catch (recordError) {
-                console.error(`failed to record export error for account ${r.id}`, recordError);
-            }
+            await recordExportError(c, r.id, message);
         }
     }
     c.header("Cache-Control", "no-store");

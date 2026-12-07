@@ -40,7 +40,6 @@ CREATE TABLE IF NOT EXISTS address (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_address_name ON address(name);
 CREATE INDEX IF NOT EXISTS idx_address_name_nocase ON address(name COLLATE NOCASE);
 
 CREATE INDEX IF NOT EXISTS idx_address_created_at ON address(created_at);
@@ -58,8 +57,6 @@ CREATE TABLE IF NOT EXISTS auto_reply_mails (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_auto_reply_mails_address ON auto_reply_mails(address);
-
 CREATE TABLE IF NOT EXISTS address_sender (
     id INTEGER PRIMARY KEY,
     address TEXT UNIQUE,
@@ -67,8 +64,6 @@ CREATE TABLE IF NOT EXISTS address_sender (
     enabled INTEGER DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-
-CREATE INDEX IF NOT EXISTS idx_address_sender_address ON address_sender(address);
 
 CREATE TABLE IF NOT EXISTS sendbox (
     id INTEGER PRIMARY KEY,
@@ -80,7 +75,6 @@ CREATE TABLE IF NOT EXISTS sendbox (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_sendbox_address ON sendbox(address);
 CREATE INDEX IF NOT EXISTS idx_sendbox_created_at ON sendbox(created_at);
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -107,8 +101,6 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_users_user_email ON users(user_email);
-
 CREATE TABLE IF NOT EXISTS users_address (
     id INTEGER PRIMARY KEY,
     user_id INTEGER,
@@ -118,8 +110,6 @@ CREATE TABLE IF NOT EXISTS users_address (
 
 CREATE INDEX IF NOT EXISTS idx_users_address_user_id ON users_address(user_id);
 
-CREATE INDEX IF NOT EXISTS idx_users_address_address_id ON users_address(address_id);
-
 CREATE TABLE IF NOT EXISTS user_roles (
     id INTEGER PRIMARY KEY,
     user_id INTEGER UNIQUE NOT NULL,
@@ -127,8 +117,6 @@ CREATE TABLE IF NOT EXISTS user_roles (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-
-CREATE INDEX IF NOT EXISTS idx_user_roles_user_id ON user_roles(user_id);
 
 CREATE TABLE IF NOT EXISTS user_passkeys (
     id INTEGER PRIMARY KEY,
@@ -141,7 +129,6 @@ CREATE TABLE IF NOT EXISTS user_passkeys (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_user_passkeys_user_id ON user_passkeys(user_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_user_passkeys_user_id_passkey_id ON user_passkeys(user_id, passkey_id);
 
 CREATE TABLE IF NOT EXISTS user_mail_accounts (
@@ -188,8 +175,6 @@ CREATE TABLE IF NOT EXISTS emails (
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_source_order_cursor
     ON emails(source, COALESCE(internal_date, received_at) DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_account ON emails(account_id, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_addr ON emails(to_addr, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
     ON emails(to_addr COLLATE NOCASE, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
@@ -331,4 +316,5 @@ CREATE TABLE IF NOT EXISTS backup_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_backup_runs_started_at ON backup_runs (started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_backup_runs_status ON backup_runs (status, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_backup_runs_status_finished ON backup_runs (status, finished_at DESC);
 `;

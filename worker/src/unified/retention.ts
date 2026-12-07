@@ -189,7 +189,8 @@ export async function purgeOldEmailBodies(
         const { meta } = await env.DB.prepare(
             `UPDATE emails
              SET html_body = NULL,
-                 text_body = '[Body purged for retention]'
+                 text_body = '[Body purged for retention]',
+                 headers_json = NULL
              WHERE COALESCE(internal_date, received_at) < ?
                AND (is_starred IS NULL OR is_starred = 0)
                AND (html_body IS NOT NULL OR text_body != '[Body purged for retention]')
@@ -202,6 +203,85 @@ export async function purgeOldEmailBodies(
     return {
         purged: totalPurged,
         limited: batches >= safeMaxBatches && changes >= safeBatchLimit,
+    };
+}
+
+const HEADERS_BACKFILL_DONE_KEY = "one-mail:retention:headers-backfill-done";
+const isMissingRawMailsTable = (error: unknown): boolean =>
+    /no such table:\s*(?:[A-Za-z0-9_]+\.)?raw_mails\b/i.test(String(error));
+
+export async function purgeLegacyEmailHeaders(
+    env: Bindings,
+    batchLimit: number = DEFAULT_BATCH_LIMIT,
+    maxBatches: number = DEFAULT_MAX_BATCHES,
+): Promise<{ purged: number; limited: boolean; skipped?: boolean }> {
+    if (env.KV && await env.KV.get(HEADERS_BACKFILL_DONE_KEY) === "1") {
+        return { purged: 0, limited: false, skipped: true };
+    }
+    const safeBatchLimit = positiveInteger(batchLimit, DEFAULT_BATCH_LIMIT);
+    const safeMaxBatches = positiveInteger(maxBatches, DEFAULT_MAX_BATCHES);
+    let totalPurged = 0;
+    let changes = 0;
+    let batches = 0;
+    do {
+        if (batches >= safeMaxBatches) break;
+        const { meta } = await env.DB.prepare(
+            `UPDATE emails
+             SET headers_json = NULL
+             WHERE html_body IS NULL
+               AND text_body = '[Body purged for retention]'
+               AND headers_json IS NOT NULL
+               AND headers_json != '{}'
+             LIMIT ?`,
+        ).bind(safeBatchLimit).run();
+        changes = resultChanges({ meta } as D1Result<unknown>);
+        totalPurged += changes;
+        batches += 1;
+    } while (changes >= safeBatchLimit);
+    if (changes < safeBatchLimit && env.KV) {
+        await env.KV.put(HEADERS_BACKFILL_DONE_KEY, "1");
+    }
+    return {
+        purged: totalPurged,
+        limited: batches >= safeMaxBatches && changes >= safeBatchLimit,
+    };
+}
+
+export async function cleanupMirroredRawMails(
+    env: Bindings,
+    days: number = 60,
+    batchLimit: number = DEFAULT_BATCH_LIMIT,
+    maxBatches: number = DEFAULT_MAX_BATCHES,
+): Promise<{ deleted: number; limited: boolean }> {
+    const cutoffIso = new Date(cutoffMs(days, Date.now())).toISOString().slice(0, 19).replace("T", " ");
+    const safeBatchLimit = positiveInteger(batchLimit, DEFAULT_BATCH_LIMIT);
+    const safeMaxBatches = positiveInteger(maxBatches, DEFAULT_MAX_BATCHES);
+    let totalDeleted = 0;
+    let deleted = 0;
+    let batches = 0;
+    try {
+        do {
+            if (batches >= safeMaxBatches) break;
+            const { meta } = await env.DB.prepare(
+                `DELETE FROM raw_mails
+                  WHERE id IN (
+                      SELECT id FROM raw_mails
+                       WHERE created_at < ?
+                         AND unified_id IS NOT NULL
+                         AND (mirror_pending IS NULL OR mirror_pending = 0)
+                       LIMIT ?
+                  )`,
+            ).bind(cutoffIso, safeBatchLimit).run();
+            deleted = resultChanges({ meta } as D1Result<unknown>);
+            totalDeleted += deleted;
+            batches += 1;
+        } while (deleted >= safeBatchLimit);
+    } catch (error) {
+        if (!isMissingRawMailsTable(error)) throw error;
+    }
+    return {
+        deleted: totalDeleted,
+        limited: batches >= safeMaxBatches && deleted >= safeBatchLimit,
     };
 }
 

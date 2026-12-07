@@ -3,6 +3,7 @@ import { INSERT_EMAIL_SQL } from "../core/ingest.ts";
 import { loadShardMap } from "./shard_map.ts";
 import { fetchShardJson } from "./shard_client.ts";
 import { isShardMode } from "../core/d1_quota.ts";
+import { clearMetaOptionsCache } from "./extra_endpoints.ts";
 import { IngestValidationError, insertArchive } from "./archival_ingest.ts";
 import { lifecycleState } from "./account_lifecycle_schema.ts";
 import { materializeAttachmentKeys, parseAttachments, releaseAttachmentGc } from "./attachments.ts";
@@ -25,9 +26,9 @@ const VALID_FOLDER_TYPES = new Set<FolderType>([
     "inbox", "sent", "drafts", "archive", "trash", "spam", "custom",
 ]);
 
-// Catalog discovery runs every five minutes. Preserve immediate metadata/error
+// Catalog discovery runs hourly. Preserve immediate metadata/error
 // changes while coalescing the heartbeat repeated by each email in the folder.
-const FOLDER_HEARTBEAT_MS = 300_000;
+const FOLDER_HEARTBEAT_MS = 60 * 60 * 1000;
 
 // Fallback classification for catalog rows that omit folder_type, and for the
 // folder heartbeat derived from synced email source_folder. QQ/163 do not set
@@ -290,7 +291,8 @@ export async function insertEmails(c: Context<HonoCustomType>, emails: Record<st
         // Do not release provisional GC records when lifecycle protection skips
         // the batch: no email row references these objects. Retention must keep
         // the records long enough to reclaim the orphaned uploads.
-        return { inserted, skipped };
+        if (inserted > 0) clearMetaOptionsCache(c.env.DB);
+    return { inserted, skipped };
     }
 
     const nowMs = Date.now();
@@ -355,6 +357,7 @@ export async function insertEmails(c: Context<HonoCustomType>, emails: Record<st
             rowsWithAttachments.map(email => nullableText(email.id)).filter((id): id is string => !!id));
     }
 
+    if (inserted > 0) clearMetaOptionsCache(c.env.DB);
     return { inserted, skipped };
 }
 

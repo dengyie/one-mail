@@ -42,6 +42,9 @@ const OUTBOUND_MAIL_JOBS_INDEXES = [
         ON outbound_mail_jobs (account_id, request_hash)`,
     `CREATE INDEX IF NOT EXISTS idx_outbound_mail_jobs_account
         ON outbound_mail_jobs (account_id, status, created_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_outbound_mail_jobs_terminal
+        ON outbound_mail_jobs (COALESCE(completed_at, updated_at))
+        WHERE status IN ('succeeded', 'failed', 'unsupported', 'superseded')`,
 ];
 
 const OUTBOUND_ATTACHMENTS_DDL = `CREATE TABLE IF NOT EXISTS outbound_attachments (

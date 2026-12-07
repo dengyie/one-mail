@@ -181,3 +181,18 @@ def test_report_failed_post_only_warns(caplog):
         with caplog.at_level(logging.WARNING, logger="one-mail-agg"):
             assert report_account_health(_config(), payload) is False
     assert "report account health error" in caplog.text
+
+
+def test_classify_error_unwraps_upload_batch_proxy_error():
+    import requests
+    from one_mail_agg.health_report import classify_error
+    from one_mail_agg.uploader import UploadBatchError
+
+    err = UploadBatchError(
+        "emails",
+        5,
+        [("primary: 1 emails", requests.exceptions.ProxyError("cannot connect to proxy"))],
+        {"inserted": 0, "skipped": 0},
+    )
+    assert classify_error(err) == "proxy"
+    assert classify_error(str(err)) == "proxy"

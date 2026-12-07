@@ -13,9 +13,8 @@ import { DB_INIT_QUERIES } from "./db_init_schema.ts";
 
 const UNIFIED_USAGE_INDEXES = [
     ['idx_emails_read_received', 'emails(is_read, received_at DESC)'],
-    ['idx_emails_star_received', 'emails(is_starred, received_at DESC)'],
-    ['idx_emails_to_read_received', 'emails(to_addr, is_read, received_at DESC)'],
-    ['idx_emails_to_star_received', 'emails(to_addr, is_starred, received_at DESC)'],
+    ['idx_emails_starred_order_cursor', 'emails(COALESCE(internal_date, received_at) DESC, id DESC) WHERE is_starred = 1'],
+    ['idx_emails_unpurged_body', "emails(COALESCE(internal_date, received_at)) WHERE (is_starred IS NULL OR is_starred = 0) AND (html_body IS NOT NULL OR text_body != '[Body purged for retention]')"],
     // to_addr 是地址语义，读路径用 COLLATE NOCASE 比较。没有这个索引，
     // 大小写不敏感的查询会退化成 emails 全表扫描，而 D1 按 rows_read 计费。
     ['idx_emails_to_addr_nocase', 'emails(to_addr COLLATE NOCASE, received_at DESC)'],

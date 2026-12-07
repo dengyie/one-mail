@@ -1,6 +1,8 @@
 """Provider folder discovery for move-target catalog population."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from urllib.parse import quote
@@ -12,9 +14,11 @@ from .uploader import quota_retry_at, upload_folders
 
 log = logging.getLogger("one-mail-agg")
 
-_DISCOVERY_INTERVAL_SECONDS = 300
+_DISCOVERY_INTERVAL_SECONDS = 3600
+_HEARTBEAT_UPLOAD_SECONDS = 21600
 _MAX_GRAPH_FOLDERS = 500
 _last_attempt: dict[tuple[str, str], float] = {}
+_last_uploaded: dict[tuple[str, str], tuple[str, float]] = {}
 
 
 def _text(value) -> str:
@@ -167,6 +171,32 @@ def _due(provider: str, account_id: str, now: float, force: bool) -> bool:
     return previous is None or now - previous >= _DISCOVERY_INTERVAL_SECONDS
 
 
+def _catalog_digest(rows: list[dict]) -> str:
+    canonical = [
+        (
+            row.get("provider"),
+            row.get("provider_folder_id"),
+            row.get("canonical_name"),
+            row.get("display_name"),
+            row.get("folder_type"),
+            row.get("uidvalidity"),
+        )
+        for row in rows
+    ]
+    canonical.sort(key=lambda item: (str(item[0] or ""), str(item[1] or ""), str(item[2] or "")))
+    return hashlib.sha256(json.dumps(canonical, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _should_upload_catalog(provider: str, account_id: str, rows: list[dict], now: float, force: bool) -> str | None:
+    digest = _catalog_digest(rows)
+    if force:
+        return digest
+    previous = _last_uploaded.get((provider, account_id))
+    if previous is not None and previous[0] == digest and (now - previous[1]) < _HEARTBEAT_UPLOAD_SECONDS:
+        return None
+    return digest
+
+
 def maybe_sync_imap_folder_catalog(
     client,
     config: Config,
@@ -182,7 +212,10 @@ def maybe_sync_imap_folder_catalog(
     try:
         rows = discover_imap_folders(client, account)
         if rows:
-            upload_folders(config, rows)
+            digest = _should_upload_catalog("imap", account.id, rows, current, force)
+            if digest is not None:
+                upload_folders(config, rows)
+                _last_uploaded[("imap", account.id)] = (digest, current)
         return len(rows)
     except Exception as error:
         if quota_retry_at(error) is not None:
@@ -213,7 +246,10 @@ def maybe_sync_graph_folder_catalog(
     try:
         rows = discovered_rows if discovered_rows is not None else discover_graph_folders(access_token, account)
         if rows:
-            upload_folders(config, rows)
+            digest = _should_upload_catalog("graph", account.id, rows, current, force)
+            if digest is not None:
+                upload_folders(config, rows)
+                _last_uploaded[("graph", account.id)] = (digest, current)
         return len(rows)
     except Exception as error:
         if quota_retry_at(error) is not None:

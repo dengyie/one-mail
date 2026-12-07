@@ -69,9 +69,10 @@ def _refresh_allowed_loopbacks() -> None:
     # ONE_MAIL_SOCKS5_PROXY may relocate the overseas tunnel; allow its loopback
     # listener alongside the built-in defaults (1080/7897 are never revoked).
     socks_raw = os.environ.get("ONE_MAIL_SOCKS5_PROXY", "").strip()
-    if socks_raw:
+    if socks_raw and socks_raw.lower() not in ("direct", "none", "off"):
         try:
             host, _, port = socks_raw.rpartition(":")
+            host = host.strip().strip("[]").lower()
             if port and int(port) and host in ("127.0.0.1", "localhost", "::1", ""):
                 new_allowed.add((ipaddress.ip_address("127.0.0.1"), int(port)))
                 new_allowed.add((ipaddress.ip_address("::1"), int(port)))

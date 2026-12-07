@@ -41,8 +41,6 @@ CREATE TABLE IF NOT EXISTS emails (
     alias_addr TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_account ON emails(account_id, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_addr ON emails(to_addr, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase
     ON emails(to_addr COLLATE NOCASE, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
@@ -50,9 +48,6 @@ CREATE INDEX IF NOT EXISTS idx_emails_alias_addr_nocase
     WHERE alias_addr IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(is_read, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_star_received ON emails(is_starred, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_read_received ON emails(to_addr, is_read, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_emails_to_star_received ON emails(to_addr, is_starred, received_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
 CREATE TABLE IF NOT EXISTS attachment_gc (
     storage_key TEXT PRIMARY KEY,

@@ -23,6 +23,10 @@ import {
     D1_ROWS_READ_LIMIT,
     D1_ROWS_WRITTEN_LIMIT,
     utcHourKeyOf,
+    type D1QuotaSnapshot,
+    type D1QuotaView,
+    type QuotaClock,
+    type QuotaDelta,
 } from "./d1_quota_limits.ts";
 import {
     acquireHourlyReadAllowance,
@@ -37,52 +41,16 @@ export {
     D1_ROWS_WRITTEN_LIMIT,
     resolveShardId,
     QuotaTelemetryError,
+    type D1QuotaSnapshot,
+    type D1QuotaView,
+    type QuotaClock,
+    type QuotaDelta,
 };
 export { D1HourlyReadBudgetError } from "./d1_quota_hourly_gate.ts";
 export const D1_QUOTA_FLUSH_INTERVAL_MS = 300_000;
 export const D1_QUOTA_ATTEMPT_INTERVAL_MS = 30_000;
 export const D1_QUOTA_KV_PREFIX = "one-mail:d1quota:";
 export const D1_QUOTA_COORDINATOR_PATH = "/quota/delta";
-
-export type QuotaDelta = {
-    rows_read: number;
-    rows_written: number;
-};
-
-export type D1QuotaSnapshot = {
-    v: 1;
-    shard_id: string;
-    utc_date: string;
-    rows_read: number;
-    rows_written: number;
-    flushed_at: number;
-    flush_count: number;
-};
-
-export type D1QuotaView = {
-    shard_id: string;
-    utc_date: string;
-    rows_read: number;
-    rows_written: number;
-    rows_read_limit: number;
-    rows_written_limit: number;
-    rows_read_pct: number;
-    rows_written_pct: number;
-    hour_key: string;
-    rows_read_hour: number;
-    rows_read_hour_limit: number;
-    rows_read_hour_pct: number;
-    rows_read_hour_reserved: number;
-    pending_unflushed: QuotaDelta;
-    flushed_at: number | null;
-    flush_count: number;
-    aggregation_mode: "durable_object" | "best_effort_kv" | "unavailable";
-    // D1 meta cannot cover account-wide management/other-project queries.
-    confidence: "partial" | "stale";
-    accounting_issues: string[];
-};
-
-export type QuotaClock = { now(): number };
 
 const defaultClock: QuotaClock = { now: () => Date.now() };
 
@@ -92,18 +60,10 @@ let lastFlushAttemptAt: number | null = null;
 let lastSuccessfulWriteAt: number | null = null;
 let flushInFlight: Promise<D1QuotaSnapshot> | null = null;
 const coordinatorDeltaByDate = new Map<string, { id: string; delta: QuotaDelta }>();
+let lastKnownCoordinatorHour: { hour_key: string; used: number } | null = null;
 let clock: QuotaClock = defaultClock;
 const accountingIssues = quotaIssues;
 const missingSnapshots = new Set<string>();
-
-type QuotaCoordinatorNamespace = {
-    getByName(name: string): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
-};
-
-type QuotaCoordinatorBindings = {
-    D1_QUOTA_COORDINATOR?: QuotaCoordinatorNamespace;
-};
-
 
 const metaCounter = (value: unknown): number => {
     if (isSafeCounter(value)) return value;
@@ -149,6 +109,7 @@ export const resetD1QuotaStateForTests = (nextClock: QuotaClock = defaultClock):
     lastSuccessfulWriteAt = null;
     flushInFlight = null;
     coordinatorDeltaByDate.clear();
+    lastKnownCoordinatorHour = null;
     accountingIssues.clear();
     missingSnapshots.clear();
     setHourlyGateClock(nextClock);
@@ -196,11 +157,9 @@ const parseSnapshot = (raw: string | null, shardId: string, utcDate: string): D1
     }
     try {
         const parsed = JSON.parse(raw) as Partial<D1QuotaSnapshot> | null;
-        const isCounter = (value: unknown): value is number =>
-            typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
         if (!parsed || parsed.v !== 1 || parsed.shard_id !== shardId || parsed.utc_date !== utcDate
-            || !isCounter(parsed.rows_read) || !isCounter(parsed.rows_written)
-            || !isCounter(parsed.flushed_at) || !isCounter(parsed.flush_count)) {
+            || !isSafeCounter(parsed.rows_read) || !isSafeCounter(parsed.rows_written)
+            || !isSafeCounter(parsed.flushed_at) || !isSafeCounter(parsed.flush_count)) {
             throw new TypeError("Invalid D1 quota snapshot schema or shard/date identity");
         }
         missingSnapshots.delete(utcDate);
@@ -327,7 +286,12 @@ export const wrapD1 = (db: D1Database, env?: Bindings): D1Database => {
                 return async <T = unknown>(statements: D1PreparedStatement[]) => {
                     if (env && statements.some(isReadBatchStatement)) await acquireHourlyReadAllowance(env);
                     const results = await target.batch<T>(statements.map(unwrapStatement));
-                    for (const result of results) await recordD1Quota(resultDelta(result), env);
+                    let rows_read = 0, rows_written = 0;
+                    for (const d of results.map(resultDelta)) {
+                        rows_read = checkedSum(rows_read, d.rows_read);
+                        rows_written = checkedSum(rows_written, d.rows_written);
+                    }
+                    await recordD1Quota({ rows_read, rows_written }, env);
                     return results;
                 };
             }
@@ -458,14 +422,19 @@ const readCoordinatorSnapshot = async (
     if (!namespace) return null;
     const shardId = resolveShardId(env);
     try {
-        const response = await namespace.getByName(shardId).fetch(
+        const response = await namespace.getByName(shardId).fetch(new Request(
             `https://quota-coordinator${D1_QUOTA_COORDINATOR_PATH}?utc_date=${encodeURIComponent(utcDate)}&shard_id=${encodeURIComponent(shardId)}`,
-        );
+        ));
         if (!response.ok) throw new Error(`coordinator returned HTTP ${response.status}`);
-        const payload = await response.json() as { snapshot?: D1QuotaSnapshot; available?: boolean };
+        const payload = await response.json() as {
+            snapshot?: D1QuotaSnapshot; available?: boolean; hour?: { hour_key?: unknown; used?: unknown };
+        };
         if (!payload.snapshot) throw new TypeError("missing coordinator snapshot");
         const snapshot = rememberSnapshot(parseSnapshot(JSON.stringify(payload.snapshot), shardId, utcDate));
         if (payload.available === false) missingSnapshots.add(utcDate);
+        if (payload.hour && typeof payload.hour.hour_key === "string" && isSafeCounter(payload.hour.used)) {
+            lastKnownCoordinatorHour = { hour_key: payload.hour.hour_key, used: payload.hour.used };
+        }
         return snapshot;
     } catch (cause) {
         throw new QuotaTelemetryError("coordinator", shardId, utcDate, `${D1_QUOTA_COORDINATOR_PATH}/${shardId}`, cause);
@@ -576,6 +545,9 @@ export const viewD1Quota = async (env: Bindings): Promise<D1QuotaView> => {
     const hourBucket = peekHourlyGateState() ?? {
         hourKey: utcHourKeyOf(clock.now()), reserved: 0, used: 0, exhausted: false,
     };
+    const coordinatedHourUsed = lastKnownCoordinatorHour?.hour_key === hourBucket.hourKey
+        ? Math.max(hourBucket.used, lastKnownCoordinatorHour.used)
+        : hourBucket.used;
     return {
         shard_id: shardId,
         utc_date: utcDate,
@@ -586,9 +558,9 @@ export const viewD1Quota = async (env: Bindings): Promise<D1QuotaView> => {
         rows_read_pct: percentOf(rows_read, D1_ROWS_READ_LIMIT),
         rows_written_pct: percentOf(rows_written, D1_ROWS_WRITTEN_LIMIT),
         hour_key: hourBucket.hourKey,
-        rows_read_hour: hourBucket.used,
+        rows_read_hour: coordinatedHourUsed,
         rows_read_hour_limit: D1_ROWS_READ_HOURLY_LIMIT,
-        rows_read_hour_pct: percentOf(hourBucket.used, D1_ROWS_READ_HOURLY_LIMIT),
+        rows_read_hour_pct: percentOf(coordinatedHourUsed, D1_ROWS_READ_HOURLY_LIMIT),
         rows_read_hour_reserved: Math.max(0, hourBucket.reserved - hourBucket.used),
         pending_unflushed: { ...pending },
         flushed_at: stored.flushed_at > 0 ? stored.flushed_at : null,

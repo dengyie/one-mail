@@ -16,17 +16,39 @@ PY=/opt/one-mail-agg/aggregator/.venv/bin/python
 CONFIG=/opt/one-mail-agg/config.json
 TS() { date "+%Y-%m-%d %H:%M:%S"; }
 
-# Route outbound HTTP/HTTPS requests to Cloudflare Worker & OAuth endpoints via local Mihomo proxy
-export HTTP_PROXY="${HTTP_PROXY:-http://127.0.0.1:7897}"
-export HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:7897}"
-export http_proxy="${http_proxy:-http://127.0.0.1:7897}"
-export https_proxy="${https_proxy:-http://127.0.0.1:7897}"
-export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost}"
-export no_proxy="${no_proxy:-127.0.0.1,localhost}"
-# Overseas IMAP/SMTP egress (Gmail/Outlook) rides the same Mihomo SOCKS5 port.
-# GCP 直连 22 被墙后 1080 隧道死透，7897 是唯一可用出口（2026-11-24 事故沉淀：
-# 此行必须留在仓库里——部署会覆盖服务器上的本文件，丢失即海外账号全熔断）。
-export ONE_MAIL_SOCKS5_PROXY="${ONE_MAIL_SOCKS5_PROXY:-127.0.0.1:7897}"
+# Optional outbound HTTP(S) proxy for Worker & OAuth endpoints.
+# Respect an explicitly empty HTTP_PROXY= / HTTPS_PROXY= (use `${VAR-default}`,
+# NOT `:-`), and derive lowercase vars rather than independently defaulting.
+export HTTP_PROXY="${HTTP_PROXY-http://127.0.0.1:7897}"
+export HTTPS_PROXY="${HTTPS_PROXY-http://127.0.0.1:7897}"
+export http_proxy="${http_proxy-$HTTP_PROXY}"
+export https_proxy="${https_proxy-$HTTPS_PROXY}"
+export NO_PROXY="${NO_PROXY-127.0.0.1,localhost}"
+export no_proxy="${no_proxy-$NO_PROXY}"
+# Overseas IMAP/SMTP egress (Gmail/Outlook) rides the local SOCKS5 proxy.
+# Respect explicit empty/direct opt-out via `${VAR-default}`.
+export ONE_MAIL_SOCKS5_PROXY="${ONE_MAIL_SOCKS5_PROXY-127.0.0.1:7897}"
+
+# Startup local proxy TCP probe: if a loopback HTTP(S)_PROXY port is configured
+# but not accepting connections, clear HTTP(S)_PROXY so direct egress works.
+_probe_url="${HTTPS_PROXY:-${HTTP_PROXY:-}}"
+if [ -n "$_probe_url" ]; then
+  if ! "$PY" - "$_probe_url" <<'PY'
+import socket, sys
+from urllib.parse import urlparse
+p = urlparse(sys.argv[1] if "://" in sys.argv[1] else f"http://{sys.argv[1]}")
+if (p.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and p.port:
+    try:
+        with socket.create_connection((p.hostname, p.port), timeout=2.0):
+            pass
+    except OSError:
+        sys.exit(1)
+PY
+  then
+    echo "[$(TS)] ERROR: local HTTP proxy $_probe_url unreachable at startup; clearing HTTP(S)_PROXY for direct egress" >> "$LOG"
+    unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+  fi
+fi
 
 echo "[$(TS)] one-mail-agg daemon start: IMAP IDLE realtime + 60s fallback poll + 5s mutation drain" >> "$LOG"
 exec "$PY" -m one_mail_agg.main "$CONFIG" --daemon >> "$LOG" 2>&1

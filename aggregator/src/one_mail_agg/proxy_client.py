@@ -11,6 +11,7 @@ log = logging.getLogger("one-mail-agg")
 OVERSEAS_IMAP_HOSTS = {
     "imap.gmail.com",
     "outlook.office365.com",
+    "outlook.office.com",
     "imap-mail.outlook.com",
     "imap.mail.yahoo.com",
     "imap.mail.me.com",
@@ -21,12 +22,19 @@ OVERSEAS_IMAP_HOSTS = {
 OVERSEAS_SMTP_HOSTS = {
     "smtp.gmail.com",
     "smtp-mail.outlook.com",
+    "smtp.office365.com",
     "mail.linux.do",
     "smtp.linux.do",
 }
 
 DEFAULT_SOCKS5_PROXY = ("127.0.0.1", 1080)
 SOCKS5_PROXY_ENV = "ONE_MAIL_SOCKS5_PROXY"
+_SOCKS5_OPT_OUT_VALUES = frozenset({"direct", "none", "off"})
+
+
+def is_socks5_proxy_disabled() -> bool:
+    """Return True when ONE_MAIL_SOCKS5_PROXY explicitly opts out (direct/none/off)."""
+    return os.environ.get(SOCKS5_PROXY_ENV, "").strip().lower() in _SOCKS5_OPT_OUT_VALUES
 
 
 def get_socks5_proxy() -> tuple[str, int]:
@@ -37,15 +45,39 @@ def get_socks5_proxy() -> tuple[str, int]:
     loopback 白名单与 IMAP/SMTP 客户端默认值都从这里取，改一处即全局生效。
     """
     raw = os.environ.get(SOCKS5_PROXY_ENV, "").strip()
-    if not raw:
+    if not raw or raw.lower() in _SOCKS5_OPT_OUT_VALUES:
         return DEFAULT_SOCKS5_PROXY
     host, _, port = raw.rpartition(":")
+    host = host.strip().strip("[]")
     try:
         return (host or DEFAULT_SOCKS5_PROXY[0], int(port) if port else DEFAULT_SOCKS5_PROXY[1])
     except ValueError:
         log.warning("Invalid %s=%r; falling back to %s:%d",
                     SOCKS5_PROXY_ENV, raw, *DEFAULT_SOCKS5_PROXY)
         return DEFAULT_SOCKS5_PROXY
+
+
+def probe_http_proxy(timeout: float = 2.0) -> bool | None:
+    """Probe the configured HTTP(S)_PROXY loopback/host listener via TCP.
+
+    Returns None if no HTTP(S)_PROXY is configured, True if reachable, False if unreachable.
+    """
+    from urllib.parse import urlparse
+    for var in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if not host:
+            continue
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+    return None
 
 
 def probe_socks5_proxy(timeout: float = 2.0) -> bool:
@@ -88,6 +120,8 @@ def is_overseas_host(host: str | None) -> bool:
 
 def should_use_proxy(host: str | None, proxy_policy: str = "auto") -> bool:
     """根据账号出站策略及目标主机综合决断是否走 SOCKS5 代理。"""
+    if is_socks5_proxy_disabled():
+        return False
     policy = str(proxy_policy or "auto").strip().lower()
     if policy == "always":
         return True
@@ -173,6 +207,24 @@ def create_socks5_socket(
         raise
 
 
+class SOCKS5IMAP4(imaplib.IMAP4):
+    """支持走 SOCKS5 代理的明文 IMAP4 客户端（用于非 SSL/STARTTLS 端口）。"""
+
+    proxy_host: str | None = None
+    proxy_port: int | None = None
+
+    def _create_socket(self, timeout=None):
+        host, port = (self.proxy_host, self.proxy_port) if self.proxy_host else get_socks5_proxy()
+        effective_timeout = float(timeout) if timeout is not None else 30.0
+        return create_socks5_socket(
+            host,
+            port,
+            self.host,
+            self.port,
+            timeout=effective_timeout,
+        )
+
+
 class SOCKS5IMAP4_SSL(imaplib.IMAP4_SSL):
     """支持走 SOCKS5 代理的 IMAP4_SSL 客户端。"""
 
@@ -181,12 +233,13 @@ class SOCKS5IMAP4_SSL(imaplib.IMAP4_SSL):
 
     def _create_socket(self, timeout=None):
         host, port = (self.proxy_host, self.proxy_port) if self.proxy_host else get_socks5_proxy()
+        effective_timeout = float(timeout) if timeout is not None else 30.0
         raw_sock = create_socks5_socket(
             host,
             port,
             self.host,
             self.port,
-            timeout=30.0,
+            timeout=effective_timeout,
         )
         return self.ssl_context.wrap_socket(raw_sock, server_hostname=self.host)
 
@@ -202,6 +255,13 @@ class ProxiedIMAPClient(IMAPClient):
         super().__init__(*args, **kwargs)
 
     def _create_IMAP4(self):
+        if not self.ssl:
+            class _CustomPlainSOCKS5(SOCKS5IMAP4):
+                proxy_host = self.proxy_host
+                proxy_port = self.proxy_port
+
+            return _CustomPlainSOCKS5(self.host, self.port, timeout=self._timeout)
+
         class _CustomSOCKS5(SOCKS5IMAP4_SSL):
             proxy_host = self.proxy_host
             proxy_port = self.proxy_port

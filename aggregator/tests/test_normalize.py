@@ -339,3 +339,23 @@ def test_normalize_no_alias_when_only_account_address():
     e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=2006, internal_date_ms=None)
     assert e["alias_addr"] is None
     assert e["delivered_to"] is None
+
+
+def test_normalize_compact_headers_strips_bulky_auth_and_received_headers():
+    raw = (
+        b"From: Sender <s@ex.com>\r\n"
+        b"To: me@qq.com\r\n"
+        b"Delivered-To: alias@ex.com\r\n"
+        b"Received: from mx1.example by mx2.example; Mon, 7 Dec 2026 00:00:00 +0000\r\n"
+        b"DKIM-Signature: v=1; a=rsa-sha256; b=" + b"X" * 1500 + b"\r\n"
+        b"ARC-Seal: i=1; a=rsa-sha256; cv=none\r\n"
+        b"Subject: Compact Test\r\n"
+        b"Content-Type: text/plain\r\n\r\nbody\r\n"
+    )
+    e = normalize_message(raw, acc(), "INBOX", uidvalidity=7, uid=2007, internal_date_ms=None)
+    hdrs = json.loads(e["headers_json"])
+    assert hdrs["Subject"] == "Compact Test"
+    assert hdrs["Delivered-To"] == "alias@ex.com"
+    assert "DKIM-Signature" not in hdrs
+    assert "Received" not in hdrs
+    assert "ARC-Seal" not in hdrs

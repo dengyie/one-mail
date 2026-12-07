@@ -273,8 +273,9 @@ jobs:
           test -f "$STAGE/deploy/d1-backup-install.sh"
           test -f "$STAGE/deploy/d1-backup.sh"
           test -f "$STAGE/deploy/one-mail-d1-backup.service"
+          test -f "$STAGE/deploy/verify-deploy.sh"
           PYTHONPATH="$STAGE/src" "$AGG/.venv/bin/python" -c \
-            'import one_mail_agg.d1_backup, one_mail_agg.mutation_jobs, one_mail_agg.mutation_main, one_mail_agg.storage_server; print("staged aggregator import OK")'
+            'import one_mail_agg.d1_backup, one_mail_agg.main, one_mail_agg.idle_worker, one_mail_agg.mutation_jobs, one_mail_agg.mutation_main, one_mail_agg.outbound_jobs, one_mail_agg.agently_source, one_mail_agg.health_report, one_mail_agg.storage_server; print("staged aggregator import OK")'
 
           # Move the old managed paths aside, then install the staged paths.
           # The trap restores these paths if any later step fails.
@@ -420,8 +421,8 @@ jobs:
           flock 9
           PRE_STATUS=$(systemctl is-active one-mail-agg 2>/dev/null || true)
           echo "pre-deploy status: $PRE_STATUS"
-          if [ "$PRE_STATUS" = "active" ]; then
-            touch /opt/one-mail-agg/.aggregator-backup-current/runtime/agg-restart-attempted
+          if [ "$PRE_STATUS" != "inactive" ] || systemctl is-enabled --quiet one-mail-agg 2>/dev/null; then
+            : > /opt/one-mail-agg/.aggregator-backup-current/runtime/agg-restart-attempted
             systemctl restart one-mail-agg
             sleep 2
             STATUS=$(systemctl is-active one-mail-agg 2>/dev/null || true)
@@ -467,19 +468,7 @@ jobs:
             done
             printf '%s\n' "$out" >&2; return 1
           }
-          AGG_STATUS=$(vssh 'systemctl is-active one-mail-agg || true')
-          STORAGE_STATUS=$(vssh 'systemctl is-active one-mail-attachment-storage || true')
-          printf '%s\n%s\n' "$AGG_STATUS" "$STORAGE_STATUS"
-          case "$AGG_STATUS" in
-            active|inactive) ;;
-            *) echo "::error::Aggregator in unexpected state after deploy: $AGG_STATUS"; exit 1 ;;
-          esac
-          case "$STORAGE_STATUS" in
-            active) ;;
-            *) echo "::error::Attachment storage in unexpected state after deploy: $STORAGE_STATUS"; exit 1 ;;
-          esac
-          # Recent aggregator heartbeat, informational only.
-          vssh 'tail -n 20 /opt/one-mail-agg/agg-loop.log' || true
+          vssh 'bash /opt/one-mail-agg/aggregator/deploy/verify-deploy.sh'
 
           # The D1 backup program is auxiliary: report it, never gate on it.
           vssh 'BASE=/opt/one-mail-agg bash /opt/one-mail-agg/aggregator/deploy/d1-backup-install.sh status' || true

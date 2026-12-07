@@ -75,3 +75,12 @@ def test_d1_backup_yields_cpu_and_io_to_mail_delivery():
     # ...but a host without those tools must not turn this into a crash loop.
     assert "command -v nice" in text
     assert "command -v ionice" in text
+
+
+def test_aggregator_deploy_runs_functional_verify_script():
+    workflow = (ROOT / ".github/workflows/aggregator_deploy.yaml").read_text(encoding="utf-8")
+    verify = (ROOT / "aggregator/deploy/verify-deploy.sh").read_text(encoding="utf-8")
+    assert 'test -f "$STAGE/deploy/verify-deploy.sh"' in workflow
+    assert "verify-deploy.sh" in workflow
+    assert "user_accounts_loaded" in verify
+    assert "http://127.0.0.1:39001/health" in verify

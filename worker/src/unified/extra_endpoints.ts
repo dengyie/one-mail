@@ -1,10 +1,31 @@
 import { Context } from "hono";
-import { isShardMode } from "../core/d1_quota.ts";
+import { isShardMode, unwrapD1 } from "../core/d1_quota.ts";
 import { resolveScopedEmailFilter } from "./auth_scope.ts";
 import { buildVerifAddrClause, escapeSqlLike, mapVerifCodeRows, stripHtmlToText } from "./verifcode.ts";
 import { boundedEmailFilter } from "./unified_sql.ts";
 
 export { stripHtmlToText };
+
+const META_OPTIONS_TTL_MS = 60_000;
+const META_CACHE_MAX_ENTRIES = 32;
+const metaOptionsCache = new WeakMap<object, Map<string, { expiresAt: number; payload: unknown }>>();
+
+export const clearMetaOptionsCache = (db?: D1Database): void => {
+    if (!db) return;
+    metaOptionsCache.delete(unwrapD1(db));
+};
+
+const metaAuthScopeKey = (c: Context<HonoCustomType>): string => {
+    const userAuth = c.get("unifiedUserAuth");
+    if (userAuth) {
+        return userAuth.isAdmin ? "admin" : `user:${userAuth.userPayload?.user_id ?? ""}`;
+    }
+    const addrAuth = c.get("addressAuth");
+    if (addrAuth) return `addr:${addrAuth.address.toLowerCase()}`;
+    const apiKey = c.get("apiKey");
+    if (apiKey) return `key:${apiKey.id ?? apiKey.role}:${apiKey.allowed_sources ?? ""}:${apiKey.allowed_accounts ?? ""}`;
+    return "anon";
+};
 
 /** 校验参数为十进制整数，失败抛 400 响应。 */
 const intOr400 = (c: Context<HonoCustomType>, v: string | undefined, fallback: number): number => {
@@ -296,6 +317,15 @@ export const getMetaOptions = async (
     c: Context<HonoCustomType>,
     query: Record<string, string | undefined> = {},
 ) => {
+    const cacheDb = unwrapD1(c.env.DB);
+    const cacheKey = `${metaAuthScopeKey(c)}|${Object.keys(query).sort().map((k) => `${k}=${query[k] ?? ""}`).join("&")}`;
+    const now = Date.now();
+    const bucket = metaOptionsCache.get(cacheDb);
+    const hit = bucket?.get(cacheKey);
+    if (hit && hit.expiresAt > now) {
+        return c.json(hit.payload);
+    }
+
     const { where, params } = boundedEmailFilter(await resolveScopedEmailFilter(c, query));
     // 分别获取 source、mailbox 与 to_addr：
     // source 基数极小，独立 DISTINCT 避免被海量不同的 to_addr 挤出截断。
@@ -312,7 +342,7 @@ export const getMetaOptions = async (
     // accounts 保持字符串数组以兼容旧调用方（含分片聚合）。
     const accounts = mailboxes.map((m) => m.account_id);
     const to_addrs = (toAddrRes.results || []).map((r) => r.to_addr).filter(Boolean);
-    return c.json({
+    const payload = {
         sources,
         accounts,
         mailboxes,
@@ -320,5 +350,13 @@ export const getMetaOptions = async (
         // Alias exposure never changes the authorization scope: this list is
         // derived from the same scoped row set as `mailboxes`.
         aliases: collectMailboxAliases(mailboxes),
-    });
+    };
+    const nextBucket = bucket ?? new Map<string, { expiresAt: number; payload: unknown }>();
+    if (!bucket) metaOptionsCache.set(cacheDb, nextBucket);
+    if (nextBucket.size >= META_CACHE_MAX_ENTRIES) {
+        const oldestKey = nextBucket.keys().next().value;
+        if (oldestKey !== undefined) nextBucket.delete(oldestKey);
+    }
+    nextBucket.set(cacheKey, { expiresAt: now + META_OPTIONS_TTL_MS, payload });
+    return c.json(payload);
 };

@@ -23,6 +23,7 @@ import time
 import requests
 
 from .config import Config
+from .transport_retry import DIRECT_PROXIES, TRANSPORT_ERRORS, run_with_proxy_fallback
 
 log = logging.getLogger("one-mail-agg")
 
@@ -221,6 +222,9 @@ def flush_pending_rt_writebacks(config: Config | None, skip_account_id: str | No
                 flushed += 1
             elif getattr(_WRITEBACK_OUTCOME, "value", None) == "gone":
                 _clear_wal_rt(config, aid, expected_rt=rt)
+            elif getattr(_WRITEBACK_OUTCOME, "value", None) == "transport":
+                log.warning("aborting remaining WAL RT writebacks for this tick after Worker transport error")
+                break
     return flushed
 
 
@@ -329,10 +333,15 @@ def report_refresh_token_to_worker(worker_base_url: str, admin_token: str,
     url = f"{worker_base_url}/admin/unified/mail_accounts/{account_id}/refresh_token"
     headers = {"x-admin-auth": admin_token}
     delay = 1.0
+    had_transport_error = False
     for attempt in range(3):
         try:
-            r = requests.post(url, json={"refresh_token": new_refresh_token},
-                              headers=headers, timeout=10)
+            r = run_with_proxy_fallback(
+                lambda: requests.post(url, json={"refresh_token": new_refresh_token},
+                                      headers=headers, timeout=10),
+                lambda: requests.post(url, json={"refresh_token": new_refresh_token},
+                                      headers=headers, timeout=10, proxies=DIRECT_PROXIES),
+            )
             if r.status_code == 200:
                 log.info("rotated refresh_token written back to Worker for account %s", account_id)
                 _WRITEBACK_OUTCOME.value = "ok"
@@ -347,12 +356,14 @@ def report_refresh_token_to_worker(worker_base_url: str, admin_token: str,
                 _WRITEBACK_OUTCOME.value = "retryable"
                 return False
         except Exception as e:
+            if isinstance(e, TRANSPORT_ERRORS):
+                had_transport_error = True
             log.warning("refresh_token write-back for %s error (attempt %d/3): %s",
                         account_id, attempt + 1, e)
         if attempt < 2:
             time.sleep(delay)
             delay = 3.0
-    _WRITEBACK_OUTCOME.value = "retryable"
+    _WRITEBACK_OUTCOME.value = "transport" if had_transport_error else "retryable"
     return False
 
 

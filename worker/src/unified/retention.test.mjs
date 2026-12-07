@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  cleanupMirroredRawMails,
   cleanupReadEmails,
   cutoffMs,
+  purgeLegacyEmailHeaders,
   purgeOldEmailBodies,
 } from "./retention.ts";
 
@@ -314,4 +316,59 @@ test("a shard without the outbound table keeps draining the primary GC set", asy
   await cleanupReadEmails(storageEnv(db), 90, 1, 1);
   assert.deepEqual(deleted, [gcKey.slice(8)]);
   assert.deepEqual(gcDeleted, [gcKey]);
+});
+
+test("purgeOldEmailBodies clears headers_json and purgeLegacyEmailHeaders marks KV when drained", async () => {
+  const calls = [];
+  const kvStore = new Map();
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          calls.push({ sql, params });
+          return {
+            run: async () => ({ meta: { changes: 1 } }),
+          };
+        },
+      };
+    },
+  };
+  const kv = {
+    get: async (k) => kvStore.get(k) ?? null,
+    put: async (k, v) => { kvStore.set(k, v); },
+  };
+  const bodyRes = await purgeOldEmailBodies({ DB: db, KV: kv }, 30, 10, 2);
+  assert.equal(bodyRes.purged, 1);
+  assert.match(calls[0].sql, /headers_json = NULL/);
+
+  const first = await purgeLegacyEmailHeaders({ DB: db, KV: kv }, 10, 2);
+  assert.deepEqual(first, { purged: 1, limited: false });
+  assert.equal(kvStore.get("one-mail:retention:headers-backfill-done"), "1");
+
+  const callsBeforeSecond = calls.length;
+  const second = await purgeLegacyEmailHeaders({ DB: db, KV: kv }, 10, 2);
+  assert.deepEqual(second, { purged: 0, limited: false, skipped: true });
+  assert.equal(calls.length, callsBeforeSecond);
+});
+
+test("cleanupMirroredRawMails only deletes mirrored rows before cutoff", async () => {
+  const calls = [];
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          calls.push({ sql, params });
+          return {
+            run: async () => ({ meta: { changes: 3 } }),
+          };
+        },
+      };
+    },
+  };
+  const res = await cleanupMirroredRawMails({ DB: db }, 60, 500, 4);
+  assert.deepEqual(res, { deleted: 3, limited: false });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].sql, /unified_id IS NOT NULL/);
+  assert.match(calls[0].sql, /mirror_pending IS NULL OR mirror_pending = 0/);
+  assert.match(calls[0].params[0], /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
 });
