@@ -476,3 +476,21 @@ test('EMAIL_COLUMNS matches db/schema.sql and db/shard-schema.sql emails columns
     assert.deepEqual(await schemaCols('schema.sql'), expected);
     assert.deepEqual(await schemaCols('shard-schema.sql'), expected);
 });
+
+test('deletionCost skips Cloudflare internal _cf_* tables during PRAGMA foreign_key_list', async () => {
+    const h = await prepared([email('a')]);
+    h.source.sqlite.exec('CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB)');
+    const baseQuery = h.source.query.bind(h.source);
+    h.source.query = async (sql, params) => {
+        if (/PRAGMA\s+foreign_key_list\s*\(\s*"?_cf_/i.test(sql)) {
+            throw new Error('SQLITE_AUTH: not authorized to run PRAGMA on _cf_ table');
+        }
+        return baseQuery(sql, params);
+    };
+    const result = await h.run('delete');
+    assert.equal(result.deleted, 1);
+    assert.equal(
+        h.source.calls.some((call) => /PRAGMA\s+foreign_key_list.*_cf_/i.test(call.sql)),
+        false,
+    );
+});

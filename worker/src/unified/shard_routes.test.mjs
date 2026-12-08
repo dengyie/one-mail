@@ -247,3 +247,96 @@ test("schema upgrades a legacy shard that predates the alias columns", async () 
     assert.equal(sqlite.prepare("SELECT to_addr FROM emails WHERE id='legacy-1'").get().to_addr, "mine@example");
     sqlite.close();
 });
+
+test("schema drops all 16 legacy email indexes, rebuilds read partial index, and stays idempotent", async () => {
+    const sqlite = new DatabaseSync(":memory:");
+    sqlite.exec(`CREATE TABLE emails (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, account_id TEXT,
+        from_addr TEXT NOT NULL, to_addr TEXT NOT NULL, subject TEXT,
+        text_body TEXT, html_body TEXT, received_at INTEGER NOT NULL,
+        internal_date INTEGER, headers_json TEXT, is_read INTEGER DEFAULT 0,
+        is_starred INTEGER DEFAULT 0, flags_json TEXT, attachments_json TEXT,
+        raw_ref TEXT, imap_uid TEXT, updated_at INTEGER, provider TEXT,
+        source_folder TEXT, source_folder_id TEXT, provider_message_id TEXT,
+        provider_thread_id TEXT, message_id_header TEXT, in_reply_to TEXT,
+        references_json TEXT, has_attachments INTEGER, source_key TEXT,
+        sync_version INTEGER, recipient_addrs_json TEXT, delivered_to TEXT, alias_addr TEXT
+    );
+    CREATE TABLE mail_account_folders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, mail_account_id TEXT NOT NULL,
+        provider TEXT NOT NULL, provider_folder_id TEXT, canonical_name TEXT NOT NULL,
+        display_name TEXT, folder_type TEXT NOT NULL, uidvalidity INTEGER,
+        last_cursor TEXT, last_sync_at INTEGER, last_error TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE mail_mutation_jobs (
+        id TEXT PRIMARY KEY, email_id TEXT NOT NULL, account_id TEXT NOT NULL,
+        source TEXT, to_addr TEXT, provider TEXT NOT NULL, operation TEXT NOT NULL,
+        desired_value INTEGER, source_folder TEXT, source_folder_id TEXT,
+        target_folder TEXT, target_folder_id TEXT, provider_message_id TEXT,
+        source_key TEXT, message_id_header TEXT, status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        lease_token TEXT, lease_until INTEGER, last_error TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER
+    );
+    CREATE INDEX idx_emails_account_sortkey ON emails(account_id, received_at DESC);
+    CREATE INDEX idx_emails_source ON emails(source);
+    CREATE INDEX idx_emails_order_received ON emails(COALESCE(internal_date, received_at) DESC);
+    CREATE INDEX idx_emails_to_order_received ON emails(to_addr, COALESCE(internal_date, received_at) DESC);
+    CREATE INDEX idx_emails_account ON emails(account_id, received_at DESC);
+    CREATE INDEX idx_emails_to_addr ON emails(to_addr, received_at DESC);
+    CREATE INDEX idx_emails_to_order_cursor ON emails(to_addr, COALESCE(internal_date, received_at) DESC, id DESC);
+    CREATE INDEX idx_emails_to_read_received ON emails(to_addr, is_read, received_at DESC);
+    CREATE INDEX idx_emails_to_star_received ON emails(to_addr, is_starred, received_at DESC);
+    CREATE INDEX idx_emails_star_received ON emails(is_starred, received_at DESC);
+    CREATE INDEX idx_emails_account_folder_order_cursor ON emails(account_id, source_folder, COALESCE(internal_date, received_at) DESC, id DESC);
+    CREATE INDEX idx_emails_provider_thread ON emails(account_id, provider_thread_id);
+    CREATE INDEX idx_emails_attachments_order_cursor ON emails(has_attachments, received_at DESC);
+    CREATE INDEX idx_emails_is_starred ON emails(is_starred);
+    CREATE INDEX idx_emails_received ON emails(received_at DESC);
+    CREATE INDEX idx_emails_source_received ON emails(source, received_at DESC);
+    CREATE INDEX idx_emails_read_received ON emails(is_read, received_at DESC);`);
+    const executed = [];
+    const db = {
+        async exec(sql) { sqlite.exec(sql); },
+        prepare(sql) {
+            let args = [];
+            return {
+                bind(...values) { args = values; return this; },
+                async run() { executed.push(sql); return { meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } }; },
+                async all() { return { results: sqlite.prepare(sql).all(...args) }; },
+                async first() { return sqlite.prepare(sql).get(...args) ?? null; },
+            };
+        },
+        async batch(statements) { return Promise.all(statements.map(statement => statement.run())); },
+    };
+    await initializeShardSchema(db);
+    const allIndexes = new Map(
+        sqlite.prepare("SELECT name, sql FROM sqlite_master WHERE type='index'").all().map((r) => [r.name, r.sql || ""])
+    );
+    for (const legacy of [
+        "idx_emails_account_sortkey", "idx_emails_source", "idx_emails_order_received",
+        "idx_emails_to_order_received", "idx_emails_account", "idx_emails_to_addr",
+        "idx_emails_to_order_cursor", "idx_emails_to_read_received", "idx_emails_to_star_received",
+        "idx_emails_star_received", "idx_emails_account_folder_order_cursor",
+        "idx_emails_provider_thread", "idx_emails_attachments_order_cursor",
+        "idx_emails_is_starred", "idx_emails_received", "idx_emails_source_received",
+    ]) {
+        assert.ok(!allIndexes.has(legacy), `legacy index ${legacy} was not dropped`);
+    }
+    assert.ok(allIndexes.get("idx_emails_read_received")?.includes("WHERE is_read = 1"));
+    for (const expected of [
+        "idx_emails_has_attachments_cursor",
+        "idx_emails_unpurged_body",
+        "idx_emails_starred_order_cursor",
+        "idx_emails_alias_meta",
+        "idx_mail_account_folders_spam",
+        "idx_mail_mutation_jobs_terminal",
+    ]) {
+        assert.ok(allIndexes.has(expected), `expected index ${expected} missing`);
+    }
+    executed.length = 0;
+    await initializeShardSchema(db);
+    assert.equal(executed.filter((sql) => sql.startsWith("DROP INDEX")).length, 0);
+    sqlite.close();
+});

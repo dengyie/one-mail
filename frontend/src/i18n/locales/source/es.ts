@@ -84,6 +84,8 @@ export const esMessages = {
   "views.admin.Statistics.d1QuotaAccounts": "Cuentas {count}: {accounts}",
   "views.admin.Statistics.d1QuotaAccountsPrimary": "BD principal: todas las demás cuentas",
   "views.admin.Statistics.d1QuotaIssues": "Incidencias de medición: {issues}",
+  "views.admin.Statistics.d1StorageLabel": "Almacenamiento D1",
+  "views.admin.Statistics.d1StorageUnknown": "Almacenamiento D1: esperando primera consulta",
   "views.admin.UserManagement.address_count": "Cantidad de direcciones",
   "views.User.address_management": "Gestión de direcciones",
   "views.admin.UserManagement.userAddressManagement": "Gestión de direcciones",

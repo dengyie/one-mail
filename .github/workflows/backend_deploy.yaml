@@ -13,6 +13,7 @@ on:
       - "package.json"
       - "pnpm-lock.yaml"
       - "scripts/prepare-worker-toml.py"
+      - "scripts/deploy-shard.sh"
       - ".github/workflows/backend_deploy.yaml"
   workflow_dispatch:
 
@@ -190,3 +191,16 @@ jobs:
             fi
           fi
           echo "Deployed for ref $DEPLOY_REF_NAME"
+
+      - name: Deploy Shard1 Worker
+        shell: bash
+        env:
+          SHARD_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.SHARD1_CLOUDFLARE_ACCOUNT_ID }}
+          SHARD_CLOUDFLARE_API_TOKEN: ${{ secrets.SHARD1_CLOUDFLARE_API_TOKEN }}
+          SHARD_TOML: ${{ secrets.SHARD1_TOML }}
+          SHARD_BASE_URL: ${{ secrets.SHARD1_BASE_URL }}
+          SHARD_TOKEN: ${{ secrets.SHARD1_TOKEN }}
+          ATTACHMENT_STORAGE_TOKEN: ${{ secrets.ATTACHMENT_STORAGE_TOKEN }}
+          DEBUG_MODE: ${{ secrets.DEBUG_MODE }}
+          DEPLOY_REF_NAME: ${{ github.ref_name }}
+        run: bash scripts/deploy-shard.sh

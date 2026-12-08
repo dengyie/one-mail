@@ -96,3 +96,23 @@ def test_mail_parser_wasm_patch_applies_cleanly():
     )
     assert res.returncode == 0, res.stderr
 
+
+def test_backend_deploy_automates_shard1_worker_and_schema_sync():
+    workflow = (ROOT / ".github/workflows/backend_deploy.yaml").read_text(encoding="utf-8")
+    deploy_shard = (ROOT / "scripts/deploy-shard.sh").read_text(encoding="utf-8")
+    assert '"scripts/deploy-shard.sh"' in workflow
+    assert "bash scripts/deploy-shard.sh" in workflow
+    for secret_name in (
+        "SHARD1_CLOUDFLARE_ACCOUNT_ID",
+        "SHARD1_CLOUDFLARE_API_TOKEN",
+        "SHARD1_TOML",
+        "SHARD1_BASE_URL",
+        "SHARD1_TOKEN",
+    ):
+        assert secret_name in workflow
+    assert "prepare-worker-toml.py --mode shard" in deploy_shard
+    assert "deployment-target.mjs" in deploy_shard
+    assert "wrangler deploy --config wrangler.shard1.toml --minify" in deploy_shard
+    assert "/shard/schema/initialize" in deploy_shard
+    assert "/shard/quota" in deploy_shard
+

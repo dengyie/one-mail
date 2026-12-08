@@ -4,8 +4,16 @@ import { ref, onMounted } from 'vue';
 import { useScopedI18n } from '@/i18n/app'
 import { User, UserCheck, MailBulk, Database } from '@vicons/fa'
 import { SendOutlined } from '@vicons/material'
+import UsageMeter from '@/components/ui/UsageMeter.vue'
 
 import { api } from '../../api'
+
+const D1_STORAGE_LIMIT_BYTES = 500 * 1024 * 1024
+const bytesToMb = (bytes) => Math.round((bytes / (1024 * 1024)) * 10) / 10
+const hasDbSize = (quota) =>
+    typeof quota?.db_size_bytes === 'number'
+    && Number.isFinite(quota.db_size_bytes)
+    && quota.db_size_bytes >= 0
 
 const message = useMessage()
 
@@ -165,6 +173,21 @@ onMounted(async () => {
                             db: quota.database_name,
                             date: quota.utc_date,
                         }) }}
+                    </p>
+                    <UsageMeter
+                        v-if="quota.reachable && hasDbSize(quota)"
+                        compact
+                        class="mt-2"
+                        :label="t('d1StorageLabel')"
+                        :used="bytesToMb(quota.db_size_bytes)"
+                        :limit="bytesToMb(quota.db_size_limit || D1_STORAGE_LIMIT_BYTES)"
+                        unit="MB"
+                        :warning-at="0.7"
+                        :danger-at="0.85"
+                        :percent-override="quota.db_size_pct"
+                    />
+                    <p v-else-if="quota.reachable" class="text-xs text-slate-400 dark:text-slate-500 mt-1 font-mono truncate">
+                        {{ t('d1StorageUnknown') }}
                     </p>
                     <p v-if="quota.accounts_known" class="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
                         {{ t('d1QuotaAccounts', { count: quota.account_ids.length, accounts: quota.account_ids.join(', ') || '-' }) }}

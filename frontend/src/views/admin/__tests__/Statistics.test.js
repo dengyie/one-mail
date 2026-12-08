@@ -57,4 +57,17 @@ describe('admin statistics D1 quota per-database cards', () => {
     expect(source).toContain("t('d1QuotaIssues'")
     expect(source).toContain('quota.accounting_issues?.length')
   })
+
+  it('renders D1 storage UsageMeter with 70% / 85% thresholds when size is known and explicit fallback otherwise', () => {
+    expect(source).toContain("import UsageMeter from '@/components/ui/UsageMeter.vue'")
+    expect(source).toContain('hasDbSize(quota)')
+    expect(source).toContain('<UsageMeter')
+    expect(source).toContain('quota.db_size_bytes')
+    expect(source).toContain('quota.db_size_limit')
+    expect(source).toContain('quota.db_size_pct')
+    expect(source).toContain(':warning-at="0.7"')
+    expect(source).toContain(':danger-at="0.85"')
+    expect(source).toContain("t('d1StorageLabel')")
+    expect(source).toContain("t('d1StorageUnknown')")
+  })
 })

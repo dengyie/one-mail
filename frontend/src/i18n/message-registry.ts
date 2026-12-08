@@ -2965,6 +2965,14 @@ export const MESSAGE_REGISTRY = {
     "d1QuotaIssues": {
       "en": "Telemetry issues: {issues}",
       "zh": "计量异常：{issues}"
+    },
+    "d1StorageLabel": {
+      "en": "D1 storage",
+      "zh": "D1 存储容量"
+    },
+    "d1StorageUnknown": {
+      "en": "D1 storage: awaiting first query",
+      "zh": "D1 存储容量：等待首次查询上报"
     }
   },
   "views.admin.SenderAccess": {

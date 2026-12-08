@@ -66,3 +66,47 @@ def test_validate_bindings_flags_missing_do_and_legacy_r2():
     assert any("Missing required bindings" in e for e in errors)
     assert any("Legacy ATTACHMENTS R2 binding remains" in e for e in errors)
     assert any("ATTACHMENT_STORAGE_URL" in e for e in errors)
+
+
+VALID_SHARD_TOML = '''
+name = "one-mail-shard1"
+workers_dev = true
+
+[vars]
+SHARD_MODE = "1"
+SHARD_ID = "shard1"
+ATTACHMENT_STORAGE_URL = "https://old.example/attachments"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "one_mail_shard1"
+database_id = "shard-db-1"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "shard-kv-1"
+
+[[r2_buckets]]
+binding = "ATTACHMENTS"
+bucket_name = "old-bucket"
+
+[[durable_objects.bindings]]
+name = "D1_QUOTA_COORDINATOR"
+class_name = "D1QuotaCoordinatorDurableObject"
+'''
+
+
+def test_transform_shard_toml_preserves_workers_dev_and_validates_shard_bindings():
+    out = MOD.transform_shard_toml(VALID_SHARD_TOML)
+    assert "workers_dev = true" in out
+    assert 'binding = "ATTACHMENTS"' not in out
+    assert MOD.ATTACHMENT_STORAGE_URL in out
+    assert MOD.validate_shard_bindings(out) == []
+
+
+def test_validate_shard_bindings_flags_missing_shard_vars_do_and_legacy_r2():
+    errors = MOD.validate_shard_bindings('name = "x"\n[vars]\nSHARD_MODE = "0"\n[[r2_buckets]]\nbinding = "ATTACHMENTS"\n')
+    assert any("D1_QUOTA_COORDINATOR" in e for e in errors)
+    assert any("SHARD_MODE" in e for e in errors)
+    assert any("SHARD_ID" in e for e in errors)
+    assert any("Legacy ATTACHMENTS R2 binding remains" in e for e in errors)

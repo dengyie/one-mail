@@ -84,6 +84,8 @@ export const jaMessages = {
   "views.admin.Statistics.d1QuotaAccounts": "アカウント {count}: {accounts}",
   "views.admin.Statistics.d1QuotaAccountsPrimary": "主 DB：その他すべてのアカウント",
   "views.admin.Statistics.d1QuotaIssues": "計測の問題：{issues}",
+  "views.admin.Statistics.d1StorageLabel": "D1 ストレージ",
+  "views.admin.Statistics.d1StorageUnknown": "D1 ストレージ：初回クエリ待機中",
   "views.admin.UserManagement.address_count": "アドレス数",
   "views.User.address_management": "アドレス管理",
   "views.admin.UserManagement.userAddressManagement": "アドレス管理",

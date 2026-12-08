@@ -84,6 +84,8 @@ export const deMessages = {
   "views.admin.Statistics.d1QuotaAccounts": "Konten {count}: {accounts}",
   "views.admin.Statistics.d1QuotaAccountsPrimary": "Primäre DB: alle übrigen Konten",
   "views.admin.Statistics.d1QuotaIssues": "Messprobleme: {issues}",
+  "views.admin.Statistics.d1StorageLabel": "D1-Speicher",
+  "views.admin.Statistics.d1StorageUnknown": "D1-Speicher: wartet auf erste Abfrage",
   "views.admin.UserManagement.address_count": "Adressanzahl",
   "views.User.address_management": "Adressverwaltung",
   "views.admin.UserManagement.userAddressManagement": "Adressverwaltung",

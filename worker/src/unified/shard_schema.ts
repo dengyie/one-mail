@@ -47,7 +47,6 @@ CREATE TABLE IF NOT EXISTS emails (
 );
 CREATE INDEX IF NOT EXISTS idx_emails_to_addr_nocase ON emails(to_addr COLLATE NOCASE, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_read_received ON emails(received_at DESC) WHERE is_read = 1;
-CREATE INDEX IF NOT EXISTS idx_emails_has_attachments_cursor ON emails(COALESCE(internal_date, received_at) DESC, id DESC) WHERE has_attachments = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_emails_imap_uid ON emails(imap_uid) WHERE imap_uid IS NOT NULL;
 CREATE TABLE IF NOT EXISTS attachment_gc (
     storage_key TEXT PRIMARY KEY,
@@ -64,6 +63,29 @@ CREATE TABLE IF NOT EXISTS scheduled_locks (
 ${ACCOUNT_LIFECYCLE_INIT_SQL}
 `;
 
+const LEGACY_EMAIL_INDEXES = [
+    "idx_emails_account_sortkey",
+    "idx_emails_source",
+    "idx_emails_order_received",
+    "idx_emails_to_order_received",
+    "idx_emails_account",
+    "idx_emails_to_addr",
+    "idx_emails_to_order_cursor",
+    "idx_emails_to_read_received",
+    "idx_emails_to_star_received",
+    "idx_emails_star_received",
+    "idx_emails_account_folder_order_cursor",
+    "idx_emails_provider_thread",
+    "idx_emails_attachments_order_cursor",
+    "idx_emails_is_starred",
+    "idx_emails_received",
+    "idx_emails_source_received",
+] as const;
+
+const LEGACY_INDEX_SQL_LIST = [...LEGACY_EMAIL_INDEXES, "idx_emails_read_received"]
+    .map((name) => `'${name}'`)
+    .join(", ");
+
 const toExecScript = (sql: string): string =>
     sql.replace(/[\r\n]/g, " ").split(";").map((part) => part.trim()).filter(Boolean).join(";\n");
 
@@ -72,11 +94,11 @@ export const initializeShardSchema = async (db: D1Database): Promise<void> => {
         await db.exec(toExecScript(SHARD_INIT_SQL));
         const { results: existingIndexes } = await db.prepare(
             `SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'emails'
-             AND name IN ('idx_emails_is_starred', 'idx_emails_received', 'idx_emails_source_received', 'idx_emails_read_received')`,
+             AND name IN (${LEGACY_INDEX_SQL_LIST})`,
         ).all<{ name: string; sql: string | null }>();
         const idxMap = new Map((existingIndexes ?? []).map((r) => [r.name, (r.sql ?? "").toUpperCase()]));
         const shardDropStmts: D1PreparedStatement[] = [];
-        for (const legacy of ["idx_emails_is_starred", "idx_emails_received", "idx_emails_source_received"]) {
+        for (const legacy of LEGACY_EMAIL_INDEXES) {
             if (idxMap.has(legacy)) shardDropStmts.push(db.prepare(`DROP INDEX IF EXISTS ${legacy}`));
         }
         const readIdxSql = idxMap.get("idx_emails_read_received") ?? "";
