@@ -937,6 +937,8 @@ export const deMessages = {
   "views.user.UserMailAccounts.cancelAction": "Abbrechen",
   "views.user.UserMailAccounts.confirm": "Verbinden",
   "views.user.UserMailAccounts.connect": "Postfach verbinden",
+  "views.user.UserMailAccounts.loadFailed": "Postfachkonten konnten nicht geladen werden.",
+  "views.user.UserMailAccounts.retryLoad": "Erneut laden",
   "views.user.UserMailAccounts.cred": "App-Kennwort / Autorisierungscode",
   "views.user.UserMailAccounts.credPlaceholderManual": "App-spezifisches Kennwort oder Autorisierungscode",
   "views.user.UserMailAccounts.credential": "App-Kennwort / Autorisierungscode",

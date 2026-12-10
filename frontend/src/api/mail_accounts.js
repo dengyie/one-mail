@@ -35,6 +35,9 @@ export const userMailAccounts = {
     smartConnect: (body) => siteClient.post('/user_api/mail_accounts/smart-connect', { body }),
     remove: (id) => siteClient.delete(`/user_api/mail_accounts/${encodeURIComponent(id)}`),
     toggle: (id) => siteClient.post(`/user_api/mail_accounts/${encodeURIComponent(id)}/toggle`),
+    // Explicit 501 until Worker/aggregator dispatch is implemented; no UI action yet.
+    testConnection: (id, options = {}) => siteClient.post(`/user_api/mail_accounts/${encodeURIComponent(id)}/test-connection`, options),
+    syncNow: (id, options = {}) => siteClient.post(`/user_api/mail_accounts/${encodeURIComponent(id)}/sync`, options),
     setCanSend: (id, canSend) => siteClient.post(
         `/admin/unified/mail_accounts/${encodeURIComponent(id)}/can_send`,
         { body: { can_send: canSend } },

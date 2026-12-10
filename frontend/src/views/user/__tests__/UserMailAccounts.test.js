@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { getMessageSource } from '../../../i18n/message-registry'
 
 const view = readFileSync(fileURLToPath(new URL('../UserMailAccounts.vue', import.meta.url)), 'utf8')
+const columns = readFileSync(fileURLToPath(new URL('../mail_account_columns.js', import.meta.url)), 'utf8')
+const overview = readFileSync(fileURLToPath(new URL('../MailAccountsOverview.vue', import.meta.url)), 'utf8')
 
 describe('external mailbox provider form contract', () => {
     it('defines IMAP and POP3 defaults for providers that support both', () => {
@@ -102,8 +104,31 @@ describe('external mailbox provider form contract', () => {
     })
 
     it('renders both sync timestamp and the latest error field', () => {
-        expect(view).toContain("key: 'last_sync_at'")
-        expect(view).toContain("key: 'last_error'")
+        expect(columns).toContain("key: 'last_sync_at'")
+        expect(columns).toContain("key: 'last_error'")
+        expect(view).toContain('showErrorDetails')
+        expect(view).toContain('errorAccount.last_error')
+    })
+
+    it('keeps desktop table actions while exposing sync status and errors in a mobile card view', () => {
+        expect(view).toContain(':scroll-x="900"')
+        expect(view).toContain('@toggle="toggle"')
+        expect(view).toContain('@toggle-can-send="toggleCanSend"')
+        expect(view).toContain('@remove="remove"')
+        expect(overview).toContain('md:hidden')
+        expect(overview).toContain("emit('error-details', row)")
+        expect(overview).toContain("emit('toggle', row)")
+        expect(overview).toContain("emit('toggle-can-send', row)")
+        expect(overview).toContain("emit('remove', row)")
+        expect(overview).toContain("emit('connect')")
+    })
+
+    it('does not present a failed account-list request as a genuinely empty mailbox list', () => {
+        expect(view).toContain('loadError.value = e.message || String(e)')
+        expect(view).toContain(':load-error="loadError"')
+        expect(view).toContain('@retry="fetchData"')
+        expect(overview).toContain('!loading && loadError')
+        expect(overview).toContain('!accounts.length && !loadError')
     })
 
     it('implements zero-config smart onboarding mode with contextual hints and outbound proxy policy', () => {

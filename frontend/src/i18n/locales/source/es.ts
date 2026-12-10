@@ -937,6 +937,8 @@ export const esMessages = {
   "views.user.UserMailAccounts.cancelAction": "Cancelar",
   "views.user.UserMailAccounts.confirm": "Conectar",
   "views.user.UserMailAccounts.connect": "Conectar buzón",
+  "views.user.UserMailAccounts.loadFailed": "No se pudieron cargar las cuentas de correo.",
+  "views.user.UserMailAccounts.retryLoad": "Reintentar carga",
   "views.user.UserMailAccounts.cred": "Contraseña de aplicación / código de autorización",
   "views.user.UserMailAccounts.credPlaceholderManual": "Contraseña específica de aplicación o código de autorización",
   "views.user.UserMailAccounts.credential": "Contraseña de aplicación / código de autorización",

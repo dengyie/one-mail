@@ -23,6 +23,7 @@ const SCOPED_KEYS = [
     'noShards', 'refresh', 'reachable', 'unreachable', 'assignedAccounts',
     'initialize', 'initializeSuccess', 'initializeFailed',
   ]],
+  ['views.user.UserMailAccounts', ['loadFailed', 'retryLoad']],
 ]
 
 describe('scoped translation keys resolve', () => {

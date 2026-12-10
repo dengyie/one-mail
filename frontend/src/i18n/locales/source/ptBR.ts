@@ -937,6 +937,8 @@ export const ptBRMessages = {
   "views.user.UserMailAccounts.cancelAction": "Cancelar",
   "views.user.UserMailAccounts.confirm": "Conectar",
   "views.user.UserMailAccounts.connect": "Conectar caixa de e-mail",
+  "views.user.UserMailAccounts.loadFailed": "Não foi possível carregar as contas de e-mail.",
+  "views.user.UserMailAccounts.retryLoad": "Tentar carregar novamente",
   "views.user.UserMailAccounts.cred": "Senha de aplicativo / código de autorização",
   "views.user.UserMailAccounts.credPlaceholderManual": "Senha específica do aplicativo ou código de autorização",
   "views.user.UserMailAccounts.credential": "Senha de aplicativo / código de autorização",

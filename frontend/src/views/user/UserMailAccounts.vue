@@ -1,16 +1,19 @@
 <script setup>
 import MailIcon from '../../components/ui/MailIcon.vue'
-import { ref, computed, onMounted, h } from 'vue'
+import { ref, computed, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useScopedI18n } from '@/i18n/app'
-import { NTag, useMessage } from 'naive-ui'
+import { useMessage } from 'naive-ui'
 import { useGlobalState } from '../../store'
 import { api } from '../../api'
 import { getRouterPathWithLang } from '../../utils'
 import { getProviderContextHint } from './onboarding_hints.js'
 import { AGENTLY_INTRO_FALLBACK, AGENTLY_MAIL_HOST, buildAgentlyOauth, isAgentlyProvider, parseAgentlyRefreshToken } from './agently_provider.js'
-import { buildBaseMailAccountColumns, buildRemoveMailAccountColumn } from './mail_account_columns.js'
+import MailAccountsOverview from './MailAccountsOverview.vue'
+import { createMailAccountColumns } from './mail_account_columns.js'
+import { getMailAccountSyncStatus } from './mail_account_status.js'
+import { runMailAccountActionOnce } from './mail_account_actions.js'
 
 const { userJwt, userSettings, adminAuth } = useGlobalState()
 const router = useRouter()
@@ -29,6 +32,22 @@ const loading = ref(false)
 const showModal = ref(false)
 const submitting = ref(false)
 const connectMode = ref('smart')
+const loadError = ref('')
+const showErrorDetails = ref(false)
+const errorAccount = ref(null)
+const pendingAccountActions = reactive(new Set())
+const isAccountActionPending = (accountId) => pendingAccountActions.has(accountId)
+const syncStatusLabel = (row) => {
+    const status = getMailAccountSyncStatus(row)
+    if (status === 'offline') return t('disabled')
+    if (status === 'error') return t('lastError')
+    if (status === 'connecting') return t('never')
+    return t('enabled')
+}
+const openErrorDetails = (row) => {
+    errorAccount.value = row
+    showErrorDetails.value = true
+}
 
 const sourceOptions = computed(() => ([
     { label: t('gmail'), value: 'gmail', source: 'imap_gmail', host: 'imap.gmail.com', port: 993, pop3Host: 'pop.gmail.com', pop3Port: 995, protocol: 'imap' },
@@ -135,16 +154,14 @@ const switchToAgentOauth = () => {
 
 const fetchData = async () => {
     loading.value = true
+    loadError.value = ''
     try {
         const res = await api.userMailAccounts.list()
-        list.value = (res.results || []).map(row => ({
-            ...row,
-            protocol: row.protocol || 'imap',
-            use_ssl: row.use_ssl ?? true,
-            pop3_ssl: row.pop3_ssl ?? true,
-            pop3_use_stls: row.pop3_use_stls ?? false,
-        }))
-    } catch (e) { message.error(e.message || 'error') }
+        list.value = res.results
+    } catch (e) {
+        loadError.value = e.message || String(e)
+        message.error(loadError.value)
+    }
     finally { loading.value = false }
 }
 
@@ -213,30 +230,18 @@ const submit = async () => {
     finally { submitting.value = false }
 }
 
-const runAccountAction = async (fn, successMsg = '') => {
+const runAccountAction = (row, fn, successMsg = '') => runMailAccountActionOnce(pendingAccountActions, row.id, async () => {
     try { await fn(); if (successMsg) message.success(successMsg); await fetchData() }
     catch (e) { message.error(e.message || 'error') }
-}
-const toggle = (row) => runAccountAction(() => api.userMailAccounts.toggle(row.id))
-const toggleCanSend = (row) => runAccountAction(() => api.userMailAccounts.setCanSend(row.id, !row.can_send))
-const remove = (row) => runAccountAction(() => api.userMailAccounts.remove(row.id), t('delete') + ' ' + t('success'))
+})
+const toggle = (row) => runAccountAction(row, () => api.userMailAccounts.toggle(row.id))
+const toggleCanSend = (row) => runAccountAction(row, () => api.userMailAccounts.setCanSend(row.id, !row.can_send))
+const remove = (row) => runAccountAction(row, () => api.userMailAccounts.remove(row.id), t('delete') + ' ' + t('success'))
 
-const columns = computed(() => [
-    ...buildBaseMailAccountColumns({ t, isAdmin, onToggle: toggle, onToggleCanSend: toggleCanSend }),
-    {
-        title: t('lastSync') || '最近同步',
-        key: 'last_sync_at',
-        render: (r) => (r.last_sync_at ? new Date(r.last_sync_at).toLocaleString() : (t('never') || '从未')),
-    },
-    {
-        title: t('lastError') || '最近错误',
-        key: 'last_error',
-        render: (r) => (r.last_error
-            ? h(NTag, { type: 'error', size: 'small', title: r.last_error }, { default: () => r.last_error })
-            : h('span', { class: 'text-slate-400' }, '—')),
-    },
-    buildRemoveMailAccountColumn({ t, onRemove: remove }),
-])
+const columns = computed(() => createMailAccountColumns({
+    t, isAdmin: isAdmin.value, statusLabel: syncStatusLabel,
+    toggle, toggleCanSend, openErrorDetails, remove, isActionPending: isAccountActionPending,
+}))
 
 onMounted(async () => {
     if (userJwt.value) await fetchData()
@@ -351,9 +356,32 @@ onMounted(async () => {
                 <n-button type="primary" secondary class="mt-5 rounded-xl px-5" @click="goToLogin">{{ t('sessionRequiredAction') || '去登录' }}</n-button>
             </div>
             <div v-else class="space-y-4">
-                <n-data-table :scroll-x="700" :columns="columns" :data="list" :loading="loading" :bordered="false" class="external-accounts-table rounded-2xl overflow-hidden" />
+                <MailAccountsOverview
+                    :accounts="list"
+                    :loading="loading"
+                    :load-error="loadError"
+                    :status-label="syncStatusLabel"
+                    :is-action-pending="isAccountActionPending"
+                    :is-admin="isAdmin"
+                    @connect="showModal = true"
+                    @retry="fetchData"
+                    @toggle="toggle"
+                    @toggle-can-send="toggleCanSend"
+                    @remove="remove"
+                    @error-details="openErrorDetails"
+                >
+                    <template #table>
+                        <n-data-table :scroll-x="900" :columns="columns" :data="list" :loading="loading" :bordered="false" class="external-accounts-table rounded-2xl overflow-hidden" />
+                    </template>
+                </MailAccountsOverview>
             </div>
         </div>
+        <n-modal v-model:show="showErrorDetails" preset="card" :title="t('lastError') || '同步错误详情'" class="max-w-xl rounded-2xl">
+            <div v-if="errorAccount" class="space-y-3">
+                <div class="text-sm font-medium text-slate-700 dark:text-slate-200">{{ errorAccount.label || errorAccount.username }}</div>
+                <pre class="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-rose-200/80 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/20 p-4 text-xs leading-5 text-rose-900 dark:text-rose-200">{{ errorAccount.last_error }}</pre>
+            </div>
+        </n-modal>
     </div>
 </template>
 

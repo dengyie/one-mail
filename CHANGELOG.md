@@ -8,6 +8,8 @@
 
 ## v1.11.0(main)
 
+- feat: |前端| 优化外部邮箱账号管理：账号页新增启用/异常/暂停概况和清晰的同步状态，失败原因可查看完整内容；窄屏改为可读账号卡片，桌面与移动端均保留启停、管理员发送授权和删除操作。账号列表请求失败时显示可重试错误状态，不再伪装成空邮箱列表；真正空列表提供直接接入入口。
+- fix: |前端| 外部邮箱账号的启停、发送授权和删除操作增加按账号互斥，避免并发点击对非幂等切换接口造成状态反转；移动端账号操作区提供具名 slot，便于后续增加同步/连接检测动作而不复制卡片布局。API 层同时提供立即同步和连接检测调用入口；Worker 目前明确返回 501，后端具备调度能力前不展示不可用按钮。
 - fix: |Full-Stack| 全栈深度 Review 后的三波次可靠性与安全加固（[PR #214](https://github.com/dengyie/one-mail/pull/214) Worker/DB、[PR #215](https://github.com/dengyie/one-mail/pull/215) Aggregator/SMTP Proxy/CI/Nginx，及本轮 Frontend/i18n Wave 3）：
   - **Worker / DB（PR #214）**：修复管理认证与签名/限频边界、外部附件校验与 D1 索引效率迁移、统一收件箱与 Telegram 接口健壮性。
   - **Aggregator / SMTP Proxy / CI / Nginx（PR #215）**：细分出站 SMTP 4xx 可重试与 5xx 终止失败，补齐 Sent 确定性 Message-ID 与重试前置对账、IDLE 外部 RT 变更隔离、SOCKS5 回环/DNS 与 fd 泄漏加固、RT WAL 链 `prev_rt` 校验、`fsync` 与重试计时器保留；加固 `smtp_proxy_server` 凭据校验、TLS 与明文 challenger、UID 索引/搜索/日期与非 root 容器信号；完善 `aggregator_deploy.yaml` 原子预检回滚、`mail-parser-wasm-worker.patch` 与 Nginx 安全响应头。

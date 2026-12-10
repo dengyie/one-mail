@@ -937,6 +937,8 @@ export const jaMessages = {
   "views.user.UserMailAccounts.cancelAction": "キャンセル",
   "views.user.UserMailAccounts.confirm": "接続",
   "views.user.UserMailAccounts.connect": "メールボックスを接続",
+  "views.user.UserMailAccounts.loadFailed": "メールアカウントを読み込めませんでした。",
+  "views.user.UserMailAccounts.retryLoad": "再読み込み",
   "views.user.UserMailAccounts.cred": "アプリパスワード / 認証コード",
   "views.user.UserMailAccounts.credPlaceholderManual": "アプリ専用パスワードまたは認証コード",
   "views.user.UserMailAccounts.credential": "アプリパスワード / 認証コード",

@@ -17,6 +17,21 @@ beforeEach(async () => {
 })
 
 describe('request ownership at the HTTP boundary', () => {
+  it.each([
+    ['testConnection', 'test-connection'],
+    ['syncNow', 'sync'],
+  ])('mailbox %s preserves authentication, cancellation and unsupported responses', async (method, endpoint) => {
+    ctx.state.userJwt.value = 'user-a'
+    const controller = new AbortController()
+    ctx.request.mockResolvedValue({ status: 501, data: { error: 'not implemented' } })
+    await expect(api.userMailAccounts[method]('account/a', { signal: controller.signal })).rejects.toMatchObject({ status: 501 })
+    expect(ctx.request).toHaveBeenCalledTimes(1)
+    const [url, config] = ctx.request.mock.calls[0]
+    expect(url).toBe(`/user_api/mail_accounts/account%2Fa/${endpoint}`)
+    expect(config.method).toBe('POST')
+    expect(config.headers['x-user-token']).toBe('user-a')
+    expect(config.signal).toBe(controller.signal)
+  })
   it('passes the view AbortSignal to axios', async () => {
     ctx.state.userJwt.value = 'user-a'
     ctx.request.mockResolvedValue({ status: 200, data: { results: [] } })

@@ -1390,6 +1390,14 @@ export const MESSAGE_REGISTRY = {
       "en": "Connect mailbox",
       "zh": "接入外部邮箱"
     },
+    "loadFailed": {
+      "en": "Could not load mailbox accounts.",
+      "zh": "邮箱账号加载失败。"
+    },
+    "retryLoad": {
+      "en": "Retry loading",
+      "zh": "重试加载"
+    },
     "confirm": {
       "en": "Connect",
       "zh": "确认接入"
