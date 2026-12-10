@@ -149,6 +149,52 @@ def test_oauth_client_factory_caches_gmail_at_and_retries_once_on_login_error(mo
     assert IMAP_OAUTH_AT_CACHE.get(("gmail", "gm-1", "RT-G")) == "G-2"
 
 
+def test_oauth_at_headroom_covers_idle_recycle_and_msa_retries_on_cached_login_error(monkeypatch):
+    assert oauth_mod._MSA_REFRESH_SKEW_SECONDS == 1200
+    assert oauth_mod._IMAP_OAUTH_AT_TTL_SECONDS == 2400.0
+    assert (3600 - oauth_mod._MSA_REFRESH_SKEW_SECONDS) <= 2400
+    assert oauth_mod._IMAP_OAUTH_AT_TTL_SECONDS <= (3600 - 900)
+
+    oauth_mod._msa_access_cache.clear()
+    redeemed = []
+
+    def fake_redeem(oauth, on_rotated=None, scope=oauth_mod._MSA_IMAP_SCOPE, token_url=oauth_mod._MSA_TOKEN_URL):
+        redeemed.append(oauth.get("refresh_token"))
+        new_rt = f"RT-M{len(redeemed) + 1}"
+        oauth["refresh_token"] = new_rt
+        if on_rotated:
+            on_rotated(new_rt)
+        return f"MSA-{len(redeemed)}", new_rt, 3600
+
+    monkeypatch.setattr(oauth_mod, "_redeem_oauth_access_token", fake_redeem)
+    logins = []
+
+    class _FakeMsaClient:
+        def oauth2_login(self, username, token):
+            logins.append(token)
+            if token == "MSA-1" and len(logins) == 2:
+                raise RuntimeError("Session invalidated - AccessTokenExpired")
+
+        def logout(self):
+            pass
+
+    monkeypatch.setattr(oauth_mod, "create_imap_client", lambda acc, timeout=30: _FakeMsaClient())
+    acc = AccountConfig(
+        id="msa-1", source="imap_outlook", host="outlook.office365.com", port=993,
+        username="u@hotmail.com", password="",
+        oauth={"provider": "msa", "client_id": "cid-m", "refresh_token": "RT-M1"},
+    )
+    try:
+        factory = oauth_mod.oauth_client_factory(acc)
+        factory(acc)  # populates MSA cache with MSA-1 (under RT-M2)
+        factory(acc)  # reuses MSA-1, fails once, invalidates MSA cache, redeems MSA-2 and retries
+        assert redeemed == ["RT-M1", "RT-M2"]
+        assert logins == ["MSA-1", "MSA-1", "MSA-2"]
+        assert oauth_mod._has_fresh_msa_cache("cid-m", "RT-M3") is True
+    finally:
+        oauth_mod._msa_access_cache.clear()
+
+
 def test_idle_heartbeat_is_one_hour_and_idle_reconnect_skips_forced_report(tmp_path, monkeypatch):
     assert idle_mod._D1_STATUS_HEARTBEAT_SECONDS == 3600.0
     assert main_mod._D1_STATUS_HEARTBEAT_SECONDS == 3600.0

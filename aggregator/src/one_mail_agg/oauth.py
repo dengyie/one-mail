@@ -14,9 +14,11 @@ from .transport_retry import DIRECT_PROXIES, run_with_proxy_fallback
 # 后，若每次重连都重新兑换，会把刷新令牌消耗得远快于访问令牌的真实寿命。
 # 缓存键是 (client_id, 兑换后的 refresh_token)：同一应用下的多张卡不会串号，
 # 其他路径轮换过 RT 后旧键自然失效。
-_MSA_REFRESH_SKEW_SECONDS = 300
+# 保持 >= 20 分钟剩余寿命，避免跨越 15 分钟 IDLE 周期尾部时出现 AccessTokenExpired。
+_MSA_REFRESH_SKEW_SECONDS = 1200
 _MSA_DEFAULT_TTL_SECONDS = 3600
 _MSA_MIN_TTL_SECONDS = 60
+_IMAP_OAUTH_AT_TTL_SECONDS = 2400.0
 # IMAP 读信与 SMTP 发信使用不同的委托权限。MSA 的 token 端点在携带 scope 时
 # 只返回该 scope 的 access_token，因此发信必须单独请求 SMTP.Send——否则
 # XOAUTH2 SMTP 会拿一个没有发信权限的 token 去认证（535/401）。
@@ -87,6 +89,20 @@ def outlook_access_token(oauth: dict, on_rotated=None) -> str:
 
 def _msa_cache_key(client_id, refresh_token) -> tuple[str, str]:
     return (str(client_id or ""), str(refresh_token or ""))
+
+
+def _has_fresh_msa_cache(client_id, refresh_token, now: float | None = None) -> bool:
+    key = _msa_cache_key(client_id, refresh_token)
+    current = now if now is not None else time.monotonic()
+    with _msa_cache_lock:
+        cached = _msa_access_cache.get(key)
+        return cached is not None and cached[1] > current
+
+
+def _invalidate_msa_access_cache(client_id, refresh_token) -> None:
+    key = _msa_cache_key(client_id, refresh_token)
+    with _msa_cache_lock:
+        _msa_access_cache.pop(key, None)
 
 
 def _cached_access_token(
@@ -217,6 +233,14 @@ def oauth_client_factory(account: AccountConfig, config=None):
             refresh_rt_from_config(config, acc)
             oauth = acc.oauth if acc.oauth is not None else {}
             old_rt = str(oauth.get("refresh_token") or "")
+            if provider == "msa":
+                if bypass_cache:
+                    _invalidate_msa_access_cache(oauth.get("client_id"), old_rt)
+                    msa_from_cache = False
+                else:
+                    msa_from_cache = _has_fresh_msa_cache(oauth.get("client_id"), old_rt)
+            else:
+                msa_from_cache = False
             if cacheable and not bypass_cache:
                 cached = IMAP_OAUTH_AT_CACHE.get((provider, acc.id, old_rt))
                 if cached is not None:
@@ -226,8 +250,9 @@ def oauth_client_factory(account: AccountConfig, config=None):
                 new_rt = str(oauth.get("refresh_token") or old_rt)
                 if new_rt != old_rt:
                     IMAP_OAUTH_AT_CACHE.invalidate((provider, acc.id, old_rt))
-                IMAP_OAUTH_AT_CACHE.put((provider, acc.id, new_rt), access, 3300.0)
-            return access, False
+                IMAP_OAUTH_AT_CACHE.put((provider, acc.id, new_rt), access, _IMAP_OAUTH_AT_TTL_SECONDS)
+                return access, False
+            return access, msa_from_cache
 
     def factory(acc: AccountConfig) -> IMAPClient:
         access, from_cache = _acquire_token(acc)
@@ -242,7 +267,11 @@ def oauth_client_factory(account: AccountConfig, config=None):
                 c.logout()
             except Exception:
                 pass
-            IMAP_OAUTH_AT_CACHE.invalidate_prefix((provider, acc.id))
+            if provider == "msa":
+                oauth = acc.oauth if acc.oauth is not None else {}
+                _invalidate_msa_access_cache(oauth.get("client_id"), oauth.get("refresh_token"))
+            else:
+                IMAP_OAUTH_AT_CACHE.invalidate_prefix((provider, acc.id))
             access, _ = _acquire_token(acc, bypass_cache=True)
             c2 = create_imap_client(acc, timeout=30)
             c2.oauth2_login(acc.username, access)

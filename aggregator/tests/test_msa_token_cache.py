@@ -32,7 +32,7 @@ def test_msa_reuses_access_token_until_refresh_window():
     rotated = []
 
     first = oauth_mod.cached_msa_access_token(oauth, rotated.append, now=1_000.0)
-    second = oauth_mod.cached_msa_access_token(oauth, rotated.append, now=1_000.0 + 3_000.0)
+    second = oauth_mod.cached_msa_access_token(oauth, rotated.append, now=1_000.0 + 2_000.0)
 
     assert first == second == "AT-1"
     assert len(responses.calls) == 1
@@ -68,15 +68,15 @@ def test_msa_cache_does_not_cross_client_ids():
 
 
 @responses.activate
-def test_msa_refreshes_five_minutes_before_expiry():
+def test_msa_refreshes_twenty_minutes_before_expiry():
     _stub_token(access="AT-1", refresh_token="RT-2", expires_in=3600)
     _stub_token(access="AT-2", refresh_token="RT-3", expires_in=3600)
     oauth = _oauth()
 
     assert oauth_mod.cached_msa_access_token(oauth, now=0.0) == "AT-1"
-    # expires_in 3600，提前 300 秒刷新：第 3300 秒整点已经不算命中。
-    assert oauth_mod.cached_msa_access_token(oauth, now=3_299.0) == "AT-1"
-    assert oauth_mod.cached_msa_access_token(oauth, now=3_300.0) == "AT-2"
+    # expires_in 3600，提前 1200 秒刷新（预留 15m IDLE 周期 + 5m 冗余）：第 2400 秒整点不再命中。
+    assert oauth_mod.cached_msa_access_token(oauth, now=2_399.0) == "AT-1"
+    assert oauth_mod.cached_msa_access_token(oauth, now=2_400.0) == "AT-2"
     assert len(responses.calls) == 2
 
 
@@ -89,8 +89,8 @@ def test_msa_missing_expires_in_uses_one_hour_default():
     oauth = _oauth()
 
     assert oauth_mod.cached_msa_access_token(oauth, now=0.0) == "AT-1"
-    assert oauth_mod.cached_msa_access_token(oauth, now=3_299.0) == "AT-1"
-    assert oauth_mod.cached_msa_access_token(oauth, now=3_300.0) == "AT-2"
+    assert oauth_mod.cached_msa_access_token(oauth, now=2_399.0) == "AT-1"
+    assert oauth_mod.cached_msa_access_token(oauth, now=2_400.0) == "AT-2"
 
 
 @responses.activate
